@@ -25,7 +25,7 @@ def run_contracts(cli: str, plugin_dir: str):
         c = kernels[required]["contract"]
         assert c.get("status") == "declared", (required, c)
     ni = kernels["NcnnInfer"]["contract"]
-    assert [p["type"] for p in ni["inputs"]] == ["Buffer"], ni
+    assert [p["type"] for p in ni["inputs"]] in (["any"], ["Buffer"]), ni
     assert [p["type"] for p in ni["outputs"]] == ["Buffer"], ni
     ss = kernels["SyntheticTensorSource"]["contract"]
     assert ss["inputs"] == [], ss

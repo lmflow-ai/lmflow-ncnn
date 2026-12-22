@@ -334,6 +334,114 @@ void TestGraphResetReusesModelWeights(const std::string& param_path,
             << std::endl;
 }
 
+#if LMFLOW_NCNN_HAS_GPU_BUFFER
+void TestGpuBufferZeroCopyInputParity(const std::string& param_path,
+                                      const std::string& bin_path) {
+  lmflow::gpu::RegisterType();
+  lmflow::KernelRunner runner("NcnnInfer", 1, 1);
+  const std::string opts = std::string(R"({"param_path":")") + param_path +
+                           R"(","bin_path":")" + bin_path +
+                           R"(","num_threads":2,"keep_batch_dim":true})";
+  CHECK(runner.set_options_json(opts.c_str()).ok());
+  CHECK(runner.initialize().ok());
+  CHECK(runner.begin_run().ok());
+
+  constexpr int kC = 3;
+  constexpr int kH = 16;
+  constexpr int kW = 16;
+  struct MockGpuOwner {
+    std::vector<float> data;
+    std::atomic<int> sync_waits{0};
+    std::atomic<int> map_calls{0};
+    std::atomic<int> unmap_calls{0};
+  };
+  auto owner = std::make_shared<MockGpuOwner>();
+  owner->data = MakeSyntheticFrame(2, kC, kH, kW);
+
+  LMFlowGpuBuffer desc = lmflow::gpu::MakeDescriptor();
+  desc.handle_kind = LMFLOW_GPU_HANDLE_HOST_BUFFER;
+  desc.memory_space = LMFLOW_GPU_MEMORY_UNIFIED;
+  desc.format = LMFLOW_GPU_FORMAT_TENSOR;
+  desc.width = kW;
+  desc.height = kH;
+  desc.channels = kC;
+  const int64_t shape[4] = {1, kC, kH, kW};
+  lmflow::gpu::SetTensorShape(desc, 4, shape, LMFLOW_DTYPE_F32,
+                              LMFLOW_GPU_LAYOUT_NCHW);
+  desc.handle.host_buffer.ptr = owner->data.data();
+  desc.handle.host_buffer.size = desc.byte_size;
+  desc.owner_ctx = owner.get();
+  desc.sync.kind = LMFLOW_GPU_SYNC_CALLBACK;
+  desc.sync.sync_ctx = owner.get();
+  desc.sync.wait_fn = [](void* ctx, uint64_t) -> int {
+    static_cast<MockGpuOwner*>(ctx)->sync_waits.fetch_add(1);
+    return LMFLOW_OK;
+  };
+  desc.host_map = [](void* ctx, void** out_ptr, size_t* out_bytes) -> int {
+    auto* o = static_cast<MockGpuOwner*>(ctx);
+    o->map_calls.fetch_add(1);
+    *out_ptr = o->data.data();
+    *out_bytes = o->data.size() * sizeof(float);
+    return LMFLOW_OK;
+  };
+  desc.host_unmap = [](void* ctx, void*) {
+    auto* o = static_cast<MockGpuOwner*>(ctx);
+    o->unmap_calls.fetch_add(1);
+  };
+
+  auto pkt = lmflow::gpu::MakePacket(desc, owner);
+  CHECK(!pkt.IsEmpty());
+  pkt.SetMetadata("frame_index", int64_t{2});
+  CHECK(runner.add_input(0, std::move(pkt)).ok());
+  CHECK(runner.process(200).ok());
+
+  auto out = runner.try_next(0);
+  CHECK(out.has_value());
+  CHECK(owner->sync_waits.load() == 1);
+  CHECK(owner->map_calls.load() == 1);
+  CHECK(owner->unmap_calls.load() == 1);
+
+  const char* src = nullptr;
+  CHECK(out->Metadata("ncnn.input_source", &src) && src != nullptr);
+  CHECK(std::string(src) == "gpu_host_map");
+
+  LMFlowBuffer out_buf{};
+  CHECK(out->AsBuffer(&out_buf));
+  CHECK(out_buf.ndim == 2 && out_buf.shape[0] == 1 && out_buf.shape[1] == 4);
+  const auto ref = TinyReferenceForward(owner->data, kH, kW);
+  const auto* got = static_cast<const float*>(out_buf.data);
+  float max_err = 0.0f;
+  for (int i = 0; i < 4; ++i) {
+    max_err = std::max(max_err, std::fabs(got[i] - ref[i]));
+  }
+  CHECK(max_err < 1e-4f);
+
+  // Reject wrong dtype GpuBuffer (U8).
+  auto dummy = std::make_shared<std::vector<uint8_t>>(
+      static_cast<size_t>(kC * kH * kW), 1);
+  LMFlowGpuBuffer bad = lmflow::gpu::MakeDescriptor();
+  bad.handle_kind = LMFLOW_GPU_HANDLE_HOST_BUFFER;
+  bad.memory_space = LMFLOW_GPU_MEMORY_HOST_PINNED;
+  bad.format = LMFLOW_GPU_FORMAT_RGB8;
+  bad.dtype = LMFLOW_DTYPE_U8;
+  bad.width = kW;
+  bad.height = kH;
+  bad.channels = kC;
+  bad.byte_size = dummy->size();
+  bad.host_ptr = dummy->data();
+  bad.handle.host_buffer.ptr = dummy->data();
+  bad.handle.host_buffer.size = dummy->size();
+  CHECK(runner.add_input(0, lmflow::gpu::MakePacket(bad, dummy)).ok());
+  CHECK(!runner.process(201).ok());
+
+  CHECK(runner.end_run().ok());
+  CHECK(runner.shutdown().ok());
+  std::cout << "[PASS] LMFlowGpuBuffer zero-copy NcnnInfer input parity "
+               "(sync_waits=1, max_err="
+            << max_err << ", source=" << src << ")" << std::endl;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -346,6 +454,9 @@ int main(int argc, char** argv) {
 
   TestKernelRunnerParityAndEdgeCases(param_path, bin_path);
   TestGraphResetReusesModelWeights(param_path, bin_path);
+#if LMFLOW_NCNN_HAS_GPU_BUFFER
+  TestGpuBufferZeroCopyInputParity(param_path, bin_path);
+#endif
 
   if (g_failures > 0) {
     std::cerr << "ncnn_plugin_test: " << g_failures << " failure(s)"
