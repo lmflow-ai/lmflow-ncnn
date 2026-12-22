@@ -1,0 +1,26 @@
+name: lmflow-ncnn
+version: 0.1.0
+abi:
+  core: 6
+  plugin: 3
+description: Out-of-tree NCNN edge inference plugin (NcnnInfer, SyntheticTensorSource, TopKClassify) for LMFlow
+kernels:
+  - name: NcnnInfer
+    inputs:
+      - name: tensor
+        type: Buffer
+    outputs:
+      - name: output
+        type: Buffer
+  - name: SyntheticTensorSource
+    inputs: []
+    outputs:
+      - name: tensor
+        type: Buffer
+  - name: TopKClassify
+    inputs:
+      - name: logits
+        type: Buffer
+    outputs:
+      - name: result
+        type: Str

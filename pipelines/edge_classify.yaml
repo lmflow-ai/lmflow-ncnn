@@ -1,0 +1,46 @@
+# Same-YAML edge inference pipeline runnable via native lmflow CLI
+# or Python prototype (python/run_prototype.py).
+executors:
+  - name: infer_pool
+    type: ThreadPoolExecutor
+    num_threads: ${executor_threads}
+
+nodes:
+  - name: source
+    kernel: SyntheticTensorSource
+    options:
+      num_frames: ${num_frames}
+      channels: 3
+      height: ${height}
+      width: ${width}
+      interval_us: 33333
+      include_batch_dim: false
+    output_ports: [tensors]
+
+  - name: ncnn_infer
+    kernel: NcnnInfer
+    executor: infer_pool
+    max_in_flight: ${max_in_flight}
+    input_queues:
+      packets: 16
+    options:
+      param_path: ${param_path}
+      bin_path: ${bin_path}
+      input_name: in0
+      output_name: out0
+      num_threads: ${ncnn_threads}
+      use_vulkan: ${use_vulkan}
+      vulkan_fallback_cpu: ${vulkan_fallback_cpu}
+    input_ports: [tensors]
+    output_ports: [logits]
+
+  - name: classify
+    kernel: TopKClassify
+    options:
+      output_path: ${output_path}
+    input_ports: [logits]
+    output_ports: [results]
+
+  - name: sink
+    kernel: SinkKernel
+    input_ports: [results]

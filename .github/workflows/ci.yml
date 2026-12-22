@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      lmflow_tag:
+        description: "LMFlow release tag to download the prebuilt SDK from"
+        required: false
+        default: "v0.7.0"
+
+permissions:
+  contents: read
+
+env:
+  LMFLOW_REPO: lmflow-ai/lmflow
+  LMFLOW_TAG: ${{ github.event.inputs.lmflow_tag || 'v0.7.0' }}
+  NCNN_TAG: "20261020"
+
+jobs:
+  desktop:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64 (LMFlow SDK + NCNN)
+            os: ubuntu-24.04
+            lmflow_platform: linux-x86_64
+          - name: macos-arm64 (LMFlow SDK + NCNN)
+            os: macos-15
+            lmflow_platform: macos-arm64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download prebuilt LMFlow SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="lmflow-${LMFLOW_TAG}-${{ matrix.lmflow_platform }}.tar.gz"
+          mkdir -p .cache/lmflow-sdk
+          curl -fsSL "https://github.com/${LMFLOW_REPO}/releases/download/${LMFLOW_TAG}/${ASSET}" \
+            | tar -xz -C .cache/lmflow-sdk --strip-components=1
+          .cache/lmflow-sdk/bin/lmflow --version
+
+      - name: Install prebuilt NCNN (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/ncnn
+          curl -fsSL -o /tmp/ncnn.zip \
+            "https://github.com/Tencent/ncnn/releases/download/${NCNN_TAG}/ncnn-${NCNN_TAG}-ubuntu-2404.zip"
+          unzip -q /tmp/ncnn.zip -d /tmp/ncnn-extract
+          mv /tmp/ncnn-extract/ncnn-${NCNN_TAG}-ubuntu-2404/* .cache/ncnn/
+          rm -rf /tmp/ncnn.zip /tmp/ncnn-extract
+
+      - name: Install prebuilt NCNN (macOS Homebrew)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install ncnn
+
+      - name: Configure and build plugin + static lib + C++ tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="$PWD/.cache/lmflow-sdk"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            PREFIX="$PREFIX;$PWD/.cache/ncnn"
+          else
+            PREFIX="$PREFIX;$(brew --prefix)"
+          fi
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$PREFIX"
+          cmake --build build --parallel
+
+      - name: Run KernelRunner + Graph::Reset() + CLI contracts & pipeline CTests
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctest --test-dir build --output-on-failure
+
+      - name: Run same-YAML Python parity & --trace benchmark smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY_BIN=python3
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            python3 -m venv .cache/pyvenv
+            .cache/pyvenv/bin/pip install -q "pylmflow>=0.7.0"
+            PY_BIN=.cache/pyvenv/bin/python
+          fi
+          "$PY_BIN" python/run_prototype.py \
+            --cli "$PWD/.cache/lmflow-sdk/bin/lmflow" \
+            --plugin-dir "$PWD/build" \
+            --out-dir build/parity_out
+          python3 benchmarks/run_benchmark.py \
+            --cli "$PWD/.cache/lmflow-sdk/bin/lmflow" \
+            --plugin-dir "$PWD/build" \
+            --out-dir build/bench_out \
+            --num-frames 32 \
+            --size 128
+
+  android-arm64:
+    name: android-arm64 (NDK static cross-compile)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download prebuilt LMFlow android-arm64 SDK & NCNN android-vulkan
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/lmflow-android .cache/ncnn-android
+          curl -fsSL "https://github.com/${LMFLOW_REPO}/releases/download/${LMFLOW_TAG}/lmflow-${LMFLOW_TAG}-android-arm64.tar.gz" \
+            | tar -xz -C .cache/lmflow-android --strip-components=1
+          curl -fsSL -o /tmp/ncnn-android.zip \
+            "https://github.com/Tencent/ncnn/releases/download/${NCNN_TAG}/ncnn-${NCNN_TAG}-android-vulkan.zip"
+          unzip -q /tmp/ncnn-android.zip -d /tmp/ncnn-android-extract
+          mv /tmp/ncnn-android-extract/ncnn-${NCNN_TAG}-android-vulkan/arm64-v8a/* .cache/ncnn-android/
+          rm -rf /tmp/ncnn-android.zip /tmp/ncnn-android-extract
+
+      - name: Cross-compile liblmflow_ncnn_static.a for Android arm64-v8a
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          test -n "$NDK" && test -f "$NDK/build/cmake/android.toolchain.cmake"
+          echo "Using Android NDK: $NDK"
+          cmake -S . -B build-android-arm64 \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_FIND_ROOT_PATH="$PWD/.cache/lmflow-android;$PWD/.cache/ncnn-android" \
+            -Dlmflow_DIR="$PWD/.cache/lmflow-android/lib/cmake/lmflow" \
+            -Dncnn_DIR="$PWD/.cache/ncnn-android/lib/cmake/ncnn" \
+            -DLMFLOW_NCNN_BUILD_SHARED_PLUGIN=OFF \
+            -DLMFLOW_NCNN_BUILD_STATIC=ON \
+            -DLMFLOW_NCNN_BUILD_TESTS=OFF
+          cmake --build build-android-arm64 --parallel
+          ls -lh build-android-arm64/liblmflow_ncnn_static.a
+          OBJ_NAME=$("$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" t build-android-arm64/liblmflow_ncnn_static.a | head -n 1)
+          mkdir -p build-android-arm64/verify
+          (cd build-android-arm64/verify && "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" x ../liblmflow_ncnn_static.a "$OBJ_NAME" && file "$OBJ_NAME" | grep -qi "ARM aarch64")
+          echo "Verified ARM aarch64 static archive: build-android-arm64/liblmflow_ncnn_static.a"

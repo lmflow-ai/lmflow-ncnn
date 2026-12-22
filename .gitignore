@@ -1,0 +1,10 @@
+build/
+build-*/
+.cache/
+__pycache__/
+*.pyc
+*.o
+*.so
+*.dylib
+*.dll
+*.a
