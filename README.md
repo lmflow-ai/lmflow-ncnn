@@ -12,7 +12,7 @@ Verified via `LMFLOW_KERNEL_PATH=build lmflow kernels --json --contracts`:
 
 | Kernel | Inputs | Outputs | Purpose |
 | --- | --- | --- | --- |
-| `NcnnInfer` | `0: Buffer` (`F32`, `[W]` / `[H,W]` / `[C,H,W]` / `[1,C,H,W]`) | `0: Buffer` (`F32`) | Loads NCNN `.param`/`.bin` once in `Initialize`, creates thread-safe `ncnn::Extractor` per `Process` (`max_in_flight > 1`), zero-copy `ncnn::Mat` input view, optional Vulkan compute with CPU fallback, preserves resident weights across `Graph::reset()`. |
+| `NcnnInfer` | `0: any` (`Buffer` or `LMFlowGpuBuffer` `lmflow.gpu.Buffer`, `F32` `[W]` / `[H,W]` / `[C,H,W]` / `[1,C,H,W]`) | `0: Buffer` (`F32`) | Loads NCNN `.param`/`.bin` once in `Initialize`, creates thread-safe `ncnn::Extractor` per `Process` (`max_in_flight > 1`), zero-copy `ncnn::Mat` / `LMFlowGpuBuffer` (`VK_EXT_external_memory_host` or mapped view) input, optional Vulkan compute with CPU fallback, preserves resident weights across `Graph::reset()`. |
 | `SyntheticTensorSource` | *(source)* | `0: Buffer` (`F32`) | Deterministic synthetic CHW/NCHW tensor generator matching `python/run_prototype.py` bit-for-bit for smoke tests and benchmarks. |
 | `TopKClassify` | `0: Buffer` (`F32`) | `0: Str` | Argmax + score/sum/L2 postprocessor emitting JSON records (and optional JSONL file output). |
 
@@ -34,8 +34,9 @@ Verified via `LMFLOW_KERNEL_PATH=build lmflow kernels --json --contracts`:
 | `keep_batch_dim` | bool | `false` | Preserve leading batch `1` dim on output when input is 4D |
 
 ### Output Metadata & Counters
-- Metadata on emitted `Buffer`: `ncnn.backend` (`"cpu"` / `"vulkan"`), `ncnn.infer_ms`, `ncnn.model_loads`, `ncnn.input_blob`, `ncnn.output_blob`, plus pass-through `frame_index`.
-- Graph counters: `ncnn.model_loads` (1 on initial load, **0 on `Graph::reset()` re-runs**), `ncnn.inferences`, `ncnn.source_frames`, `ncnn.classified`.
+- Metadata on emitted `Buffer`: `ncnn.backend` (`"cpu"` / `"vulkan"`), `ncnn.input_source` (`"cpu_buffer"` / `"gpu_vk_ext_host"` / `"gpu_host_map"`), `ncnn.infer_ms`, `ncnn.model_loads`, `ncnn.input_blob`, `ncnn.output_blob`, plus pass-through `frame_index`.
+- Graph counters: `ncnn.model_loads` (1 on initial load, **0 on `Graph::reset()` re-runs**), `ncnn.inferences`, `ncnn.gpu_vk_ext_host_zero_copy`, `ncnn.gpu_host_map_view`, `ncnn.source_frames`, `ncnn.classified`.
+- Cross-plugin zero-copy `LMFlowGpuBuffer` (`lmflow.gpu.Buffer`) support compiles automatically when built against an LMFlow SDK that ships `<lmflow/gpu_buffer.hpp>` (`v0.8.x+`), while remaining source-compatible with `v0.7.0`/`v0.8.0` SDKs.
 
 ## Quick Start (Prebuilt LMFlow SDK + Prebuilt NCNN)
 

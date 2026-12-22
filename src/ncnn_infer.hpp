@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -14,10 +15,20 @@
 #include "net.h"
 #include "platform.h"
 #if NCNN_VULKAN
+#include "allocator.h"
 #include "gpu.h"
 #endif
 
 #include <lmflow/flow.hpp>
+#if defined(__has_include)
+#if __has_include(<lmflow/gpu_buffer.hpp>)
+#include <lmflow/gpu_buffer.hpp>
+#define LMFLOW_NCNN_HAS_GPU_BUFFER 1
+#endif
+#endif
+#ifndef LMFLOW_NCNN_HAS_GPU_BUFFER
+#define LMFLOW_NCNN_HAS_GPU_BUFFER 0
+#endif
 
 namespace lmflow_ncnn {
 
@@ -72,12 +83,183 @@ inline int EnsureVulkanDevice(int requested_index) {
   }
   return best_hardware_gpu;
 }
-#endif
+
+inline uint64_t QueryExtHostPointerAlignment(const ncnn::VulkanDevice* vkdev) {
+  if (!vkdev || !vkdev->info.support_VK_EXT_external_memory_host() ||
+      !vkdev->vkGetMemoryHostPointerPropertiesEXT ||
+      !ncnn::vkGetPhysicalDeviceProperties2KHR) {
+    return 0;
+  }
+  VkPhysicalDeviceExternalMemoryHostPropertiesEXT host_props{};
+  host_props.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
+  VkPhysicalDeviceProperties2KHR props2{};
+  props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR;
+  props2.pNext = &host_props;
+  ncnn::vkGetPhysicalDeviceProperties2KHR(vkdev->info.physical_device(),
+                                          &props2);
+  return static_cast<uint64_t>(host_props.minImportedHostPointerAlignment);
+}
+
+// RAII wrapper importing a page-aligned host-mapped GPU allocation directly
+// into NCNN's VkDevice via VK_EXT_external_memory_host (zero memcpy).
+class ScopedVkExtHostBuffer {
+ public:
+  ScopedVkExtHostBuffer() = default;
+  ~ScopedVkExtHostBuffer() { Reset(); }
+  ScopedVkExtHostBuffer(const ScopedVkExtHostBuffer&) = delete;
+  ScopedVkExtHostBuffer& operator=(const ScopedVkExtHostBuffer&) = delete;
+
+  bool Import(const ncnn::VulkanDevice* vkdev, void* host_ptr,
+              uint64_t mapped_capacity, uint64_t required_bytes,
+              uint64_t min_align) {
+    Reset();
+    if (!vkdev || !host_ptr || min_align == 0 || required_bytes == 0 ||
+        !vkdev->info.support_VK_EXT_external_memory_host() ||
+        !vkdev->vkGetMemoryHostPointerPropertiesEXT ||
+        !ncnn::vkCreateBuffer || !ncnn::vkGetBufferMemoryRequirements ||
+        !ncnn::vkAllocateMemory || !ncnn::vkBindBufferMemory) {
+      return false;
+    }
+    const auto addr = reinterpret_cast<uintptr_t>(host_ptr);
+    if ((addr % static_cast<uintptr_t>(min_align)) != 0) {
+      return false;
+    }
+    const uint64_t aligned_size =
+        ((required_bytes + min_align - 1) / min_align) * min_align;
+    if (aligned_size == 0 || aligned_size > mapped_capacity) {
+      return false;
+    }
+
+    VkMemoryHostPointerPropertiesEXT hp{};
+    hp.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+    if (vkdev->vkGetMemoryHostPointerPropertiesEXT(
+            vkdev->vkdevice(),
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host_ptr,
+            &hp) != VK_SUCCESS ||
+        hp.memoryTypeBits == 0) {
+      return false;
+    }
+
+    VkExternalMemoryBufferCreateInfo ext_buf_ci{};
+    ext_buf_ci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    ext_buf_ci.handleTypes =
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+
+    VkBufferCreateInfo buf_ci{};
+    buf_ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buf_ci.pNext = &ext_buf_ci;
+    buf_ci.size = static_cast<VkDeviceSize>(aligned_size);
+    buf_ci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                   VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    buf_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    if (ncnn::vkCreateBuffer(vkdev->vkdevice(), &buf_ci, nullptr, &buffer_) !=
+        VK_SUCCESS) {
+      buffer_ = VK_NULL_HANDLE;
+      return false;
+    }
+    vkdev_ = vkdev;
+
+    VkMemoryRequirements req{};
+    ncnn::vkGetBufferMemoryRequirements(vkdev_->vkdevice(), buffer_, &req);
+    const uint32_t valid_bits = req.memoryTypeBits & hp.memoryTypeBits;
+    if (valid_bits == 0 || req.size > mapped_capacity) {
+      Reset();
+      return false;
+    }
+    const uint64_t alloc_size =
+        ((static_cast<uint64_t>(req.size) + min_align - 1) / min_align) *
+        min_align;
+    if (alloc_size > mapped_capacity) {
+      Reset();
+      return false;
+    }
+
+    const uint32_t mem_idx = vkdev_->find_memory_index(
+        valid_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        0);
+    if (mem_idx == static_cast<uint32_t>(-1)) {
+      Reset();
+      return false;
+    }
+
+    VkImportMemoryHostPointerInfoEXT import_info{};
+    import_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+    import_info.handleType =
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    import_info.pHostPointer = host_ptr;
+
+    VkMemoryAllocateInfo alloc_ci{};
+    alloc_ci.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_ci.pNext = &import_info;
+    alloc_ci.allocationSize = static_cast<VkDeviceSize>(alloc_size);
+    alloc_ci.memoryTypeIndex = mem_idx;
+
+    if (ncnn::vkAllocateMemory(vkdev_->vkdevice(), &alloc_ci, nullptr,
+                               &memory_) != VK_SUCCESS) {
+      memory_ = VK_NULL_HANDLE;
+      Reset();
+      return false;
+    }
+
+    if (ncnn::vkBindBufferMemory(vkdev_->vkdevice(), buffer_, memory_, 0) !=
+        VK_SUCCESS) {
+      Reset();
+      return false;
+    }
+
+    buf_mem_.buffer = buffer_;
+    buf_mem_.offset = 0;
+    buf_mem_.capacity = static_cast<size_t>(alloc_size);
+    buf_mem_.memory = memory_;
+    buf_mem_.mapped_ptr = nullptr;
+    buf_mem_.memory_type_index = mem_idx;
+    buf_mem_.access_flags = VK_ACCESS_HOST_WRITE_BIT |
+                            VK_ACCESS_SHADER_WRITE_BIT |
+                            VK_ACCESS_MEMORY_WRITE_BIT;
+    buf_mem_.stage_flags = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    buf_mem_.refcount = 1;
+    return true;
+  }
+
+  ncnn::VkBufferMemory* memory_view() { return &buf_mem_; }
+
+  void Reset() {
+    if (vkdev_) {
+      if (buffer_ != VK_NULL_HANDLE && ncnn::vkDestroyBuffer) {
+        ncnn::vkDestroyBuffer(vkdev_->vkdevice(), buffer_, nullptr);
+      }
+      if (memory_ != VK_NULL_HANDLE && ncnn::vkFreeMemory) {
+        ncnn::vkFreeMemory(vkdev_->vkdevice(), memory_, nullptr);
+      }
+    }
+    vkdev_ = nullptr;
+    buffer_ = VK_NULL_HANDLE;
+    memory_ = VK_NULL_HANDLE;
+  }
+
+ private:
+  const ncnn::VulkanDevice* vkdev_ = nullptr;
+  VkBuffer buffer_ = VK_NULL_HANDLE;
+  VkDeviceMemory memory_ = VK_NULL_HANDLE;
+  ncnn::VkBufferMemory buf_mem_{};
+};
+#endif  // NCNN_VULKAN
 
 class NcnnInferKernel : public lmflow::Kernel {
  public:
   static void GetContract(lmflow::Contract& c) {
+#if LMFLOW_NCNN_HAS_GPU_BUFFER
+    // Accepts both built-in CPU Buffer and cross-plugin lmflow.gpu.Buffer.
+    c.InputSetAny(0);
+    lmflow::gpu::RegisterType();
+#else
     c.InputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
+#endif
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
   }
 
@@ -87,6 +269,9 @@ class NcnnInferKernel : public lmflow::Kernel {
   }
 
   lmflow::Status Initialize(lmflow::Context& cc) override {
+#if LMFLOW_NCNN_HAS_GPU_BUFFER
+    lmflow::gpu::RegisterType();
+#endif
     const char* param_cstr = nullptr;
     if (cc.RequireOption("param_path", &param_cstr) != LMFLOW_OK ||
         !param_cstr || !*param_cstr) {
@@ -146,6 +331,10 @@ class NcnnInferKernel : public lmflow::Kernel {
     net_.opt.use_subgroup_ops = use_subgroup_ops;
 
     active_backend_ = "cpu";
+#if NCNN_VULKAN
+    vkdev_ = nullptr;
+    ext_host_align_ = 0;
+#endif
     if (use_vulkan_requested_) {
 #if NCNN_VULKAN
       const int gpu_idx = EnsureVulkanDevice(vulkan_device_index);
@@ -153,6 +342,8 @@ class NcnnInferKernel : public lmflow::Kernel {
         net_.set_vulkan_device(gpu_idx);
         net_.opt.use_vulkan_compute = true;
         active_backend_ = "vulkan";
+        vkdev_ = net_.vulkan_device();
+        ext_host_align_ = QueryExtHostPointerAlignment(vkdev_);
       } else if (!vulkan_fallback_cpu_) {
         return cc.Fail(
             "NcnnInfer: use_vulkan=true requested but no physical Vulkan GPU "
@@ -199,88 +390,294 @@ class NcnnInferKernel : public lmflow::Kernel {
       return cc.Fail("NcnnInfer: input 0 is empty");
     }
 
-    LMFlowBuffer buf{};
-    if (!pkt.AsBuffer(&buf)) {
-      return cc.Fail("NcnnInfer: input 0 must be a Buffer");
-    }
-    if (buf.device != LMFLOW_DEVICE_CPU) {
-      return cc.Fail("NcnnInfer: only CPU buffers are supported on input 0");
-    }
-    if (buf.dtype != LMFLOW_DTYPE_F32) {
-      return cc.Fail("NcnnInfer: input buffer must have dtype F32");
-    }
-    if (!buf.data) {
-      return cc.Fail("NcnnInfer: input buffer data pointer is null");
-    }
-
-    // Parse shape: [W], [H, W], [C, H, W], or [1, C, H, W].
-    const int ndim = static_cast<int>(buf.ndim);
     int w = 0;
     int h = 1;
     int c = 1;
     int mat_dims = 0;
     bool input_had_batch = false;
-
-    if (ndim == 1) {
-      w = static_cast<int>(buf.shape[0]);
-      mat_dims = 1;
-    } else if (ndim == 2) {
-      h = static_cast<int>(buf.shape[0]);
-      w = static_cast<int>(buf.shape[1]);
-      mat_dims = 2;
-    } else if (ndim == 3) {
-      c = static_cast<int>(buf.shape[0]);
-      h = static_cast<int>(buf.shape[1]);
-      w = static_cast<int>(buf.shape[2]);
-      mat_dims = 3;
-    } else if (ndim == 4) {
-      if (buf.shape[0] != 1) {
-        return cc.Fail("NcnnInfer: 4D input tensor must have batch size 1");
-      }
-      input_had_batch = true;
-      c = static_cast<int>(buf.shape[1]);
-      h = static_cast<int>(buf.shape[2]);
-      w = static_cast<int>(buf.shape[3]);
-      mat_dims = 3;
-    } else {
-      return cc.Fail("NcnnInfer: input buffer rank must be 1, 2, 3, or 4");
-    }
-
-    if (w <= 0 || h <= 0 || c <= 0) {
-      return cc.Fail("NcnnInfer: all tensor dimensions must be positive");
-    }
-
-    // Zero-copy external-memory ncnn::Mat view over contiguous float32 data.
-    void* raw_ptr = buf.data;
-    ncnn::Mat in;
-    if (mat_dims == 1) {
-      in = ncnn::Mat(w, raw_ptr, sizeof(float));
-    } else if (mat_dims == 2) {
-      in = ncnn::Mat(w, h, raw_ptr, sizeof(float));
-    } else {
-      in = ncnn::Mat(w, h, c, raw_ptr, sizeof(float));
-    }
-
-    const auto t0 = std::chrono::steady_clock::now();
-    ncnn::Extractor ex = net_.create_extractor();
-    ex.set_light_mode(light_mode_);
-
-    if (ex.input(input_name_.c_str(), in) != 0) {
-      return cc.Fail(
-          ("NcnnInfer: Extractor::input failed for blob '" + input_name_ + "'")
-              .c_str());
-    }
-
+    const char* input_source = "cpu_buffer";
     ncnn::Mat out;
-    if (ex.extract(output_name_.c_str(), out) != 0) {
-      return cc.Fail(
-          ("NcnnInfer: Extractor::extract failed for blob '" + output_name_ +
-           "'")
-              .c_str());
+    double infer_ms = 0.0;
+
+    auto parse_shape = [&](int ndim, const int64_t* shape) -> const char* {
+      if (ndim == 1) {
+        w = static_cast<int>(shape[0]);
+        mat_dims = 1;
+      } else if (ndim == 2) {
+        h = static_cast<int>(shape[0]);
+        w = static_cast<int>(shape[1]);
+        mat_dims = 2;
+      } else if (ndim == 3) {
+        c = static_cast<int>(shape[0]);
+        h = static_cast<int>(shape[1]);
+        w = static_cast<int>(shape[2]);
+        mat_dims = 3;
+      } else if (ndim == 4) {
+        if (shape[0] != 1) {
+          return "NcnnInfer: 4D input tensor must have batch size 1";
+        }
+        input_had_batch = true;
+        c = static_cast<int>(shape[1]);
+        h = static_cast<int>(shape[2]);
+        w = static_cast<int>(shape[3]);
+        mat_dims = 3;
+      } else {
+        return "NcnnInfer: input tensor rank must be 1, 2, 3, or 4";
+      }
+      if (w <= 0 || h <= 0 || c <= 0) {
+        return "NcnnInfer: all tensor dimensions must be positive";
+      }
+      return nullptr;
+    };
+
+    auto make_cpu_mat = [&](void* raw_ptr, ncnn::Mat* owned_fallback) -> ncnn::Mat {
+      if (mat_dims == 1) {
+        return ncnn::Mat(w, raw_ptr, sizeof(float));
+      }
+      if (mat_dims == 2) {
+        return ncnn::Mat(w, h, raw_ptr, sizeof(float));
+      }
+      const size_t plane = static_cast<size_t>(w) * static_cast<size_t>(h);
+      if (c == 1 || (plane % 4) == 0) {
+        // Exact 16-byte cstep match: zero-copy external memory view.
+        return ncnn::Mat(w, h, c, raw_ptr, sizeof(float));
+      }
+      // Odd plane size where ncnn::Mat pads each channel to 16-byte cstep.
+      owned_fallback->create(w, h, c, sizeof(float));
+      const auto* src_f = static_cast<const float*>(raw_ptr);
+      for (int ch = 0; ch < c; ++ch) {
+        std::memcpy(owned_fallback->channel(ch),
+                    src_f + static_cast<size_t>(ch) * plane,
+                    plane * sizeof(float));
+      }
+      return *owned_fallback;
+    };
+
+#if LMFLOW_NCNN_HAS_GPU_BUFFER
+    if (const LMFlowGpuBuffer* gpu = lmflow::gpu::TryGet(pkt)) {
+      if (gpu->dtype != LMFLOW_DTYPE_F32) {
+        return cc.Fail("NcnnInfer: LMFlowGpuBuffer input must have dtype F32");
+      }
+      if (gpu->ndim > 0) {
+        if (const char* err =
+                parse_shape(static_cast<int>(gpu->ndim), gpu->tensor_shape)) {
+          return cc.Fail(err);
+        }
+      } else if (gpu->width > 0 && gpu->height > 0 && gpu->channels > 0) {
+        c = static_cast<int>(gpu->channels);
+        h = static_cast<int>(gpu->height);
+        w = static_cast<int>(gpu->width);
+        mat_dims = 3;
+      } else {
+        return cc.Fail("NcnnInfer: LMFlowGpuBuffer missing valid tensor shape");
+      }
+
+      const uint64_t plane_elems =
+          static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+      const uint64_t required_bytes =
+          plane_elems * static_cast<uint64_t>(c) * sizeof(float);
+      const bool vkmat_contiguous =
+          (mat_dims < 3) || (c == 1) || ((plane_elems % 4) == 0);
+      bool ran_vkmat = false;
+
+#if NCNN_VULKAN
+      // Path A: Same-VkDevice direct VkBuffer -> ncnn::VkMat (zero CPU touch).
+      if (active_backend_ == "vulkan" && vkdev_ != nullptr &&
+          vkmat_contiguous && gpu->handle_kind == LMFLOW_GPU_HANDLE_VK_BUFFER &&
+          gpu->handle.vk_buffer.device == vkdev_->vkdevice() &&
+          gpu->handle.vk_buffer.buffer != 0) {
+        const int wst = lmflow::gpu::WaitReady(*gpu);
+        if (wst != LMFLOW_OK) {
+          return cc.Fail(
+              ("NcnnInfer: GpuBuffer sync wait failed (status=" +
+               std::to_string(wst) + ")")
+                  .c_str());
+        }
+        ncnn::VkBufferMemory mem{};
+#if defined(__LP64__) || defined(_WIN64) || (defined(__x86_64__) && !defined(__ILP32__)) || defined(__aarch64__)
+        mem.buffer = reinterpret_cast<VkBuffer>(
+            static_cast<uintptr_t>(gpu->handle.vk_buffer.buffer));
+        mem.memory = reinterpret_cast<VkDeviceMemory>(
+            static_cast<uintptr_t>(gpu->handle.vk_buffer.memory));
+#else
+        mem.buffer = static_cast<VkBuffer>(gpu->handle.vk_buffer.buffer);
+        mem.memory = static_cast<VkDeviceMemory>(gpu->handle.vk_buffer.memory);
+#endif
+        mem.offset = static_cast<size_t>(gpu->handle.vk_buffer.offset);
+        const uint64_t vk_cap = gpu->handle.vk_buffer.allocation_size > 0
+                                    ? gpu->handle.vk_buffer.allocation_size
+                                    : required_bytes;
+        mem.capacity = static_cast<size_t>(vk_cap);
+        mem.mapped_ptr = nullptr;
+        mem.memory_type_index = gpu->handle.vk_buffer.memory_type_index;
+        mem.access_flags =
+            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        mem.stage_flags = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        mem.refcount = 1;
+
+        ncnn::VkMat vk_in;
+        if (mat_dims == 1) {
+          vk_in = ncnn::VkMat(w, &mem, sizeof(float), nullptr);
+        } else if (mat_dims == 2) {
+          vk_in = ncnn::VkMat(w, h, &mem, sizeof(float), nullptr);
+        } else {
+          vk_in = ncnn::VkMat(w, h, c, &mem, sizeof(float), nullptr);
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+          ncnn::Extractor ex = net_.create_extractor();
+          ex.set_light_mode(light_mode_);
+          if (ex.input(input_name_.c_str(), vk_in) != 0) {
+            return cc.Fail(
+                ("NcnnInfer: Extractor::input(VkMat) failed for blob '" +
+                 input_name_ + "'")
+                    .c_str());
+          }
+          if (ex.extract(output_name_.c_str(), out) != 0) {
+            return cc.Fail(
+                ("NcnnInfer: Extractor::extract failed for blob '" +
+                 output_name_ + "'")
+                    .c_str());
+          }
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        infer_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        input_source = "gpu_vk_direct";
+        cc.CounterAdd("ncnn.gpu_zero_copy_vk_direct", 1);
+        ran_vkmat = true;
+      }
+#endif  // NCNN_VULKAN
+
+      if (!ran_vkmat) {
+        std::unique_ptr<lmflow::gpu::HostMapGuard> map;
+        try {
+          map = std::make_unique<lmflow::gpu::HostMapGuard>(*gpu);
+        } catch (const std::exception& e) {
+          return cc.Fail(
+              (std::string("NcnnInfer: GpuBuffer host_map failed: ") + e.what())
+                  .c_str());
+        }
+        if (!map->data() || map->byte_size() < required_bytes) {
+          return cc.Fail(
+              "NcnnInfer: mapped GpuBuffer smaller than tensor shape");
+        }
+
+#if NCNN_VULKAN
+        // Path B: Cross-device zero-copy VK_EXT_external_memory_host -> VkMat.
+        if (active_backend_ == "vulkan" && vkdev_ != nullptr &&
+            vkmat_contiguous && ext_host_align_ > 0) {
+          uint64_t mapped_cap = static_cast<uint64_t>(map->byte_size());
+          if (gpu->handle_kind == LMFLOW_GPU_HANDLE_VK_BUFFER &&
+              gpu->handle.vk_buffer.offset == 0 &&
+              gpu->handle.vk_buffer.allocation_size >= mapped_cap &&
+              (gpu->handle.vk_buffer.allocation_size % ext_host_align_) == 0) {
+            mapped_cap = gpu->handle.vk_buffer.allocation_size;
+          }
+          ScopedVkExtHostBuffer imported;
+          if (imported.Import(vkdev_, const_cast<void*>(map->data()),
+                              mapped_cap, required_bytes, ext_host_align_)) {
+            ncnn::VkMat vk_in;
+            if (mat_dims == 1) {
+              vk_in =
+                  ncnn::VkMat(w, imported.memory_view(), sizeof(float), nullptr);
+            } else if (mat_dims == 2) {
+              vk_in = ncnn::VkMat(w, h, imported.memory_view(), sizeof(float),
+                                  nullptr);
+            } else {
+              vk_in = ncnn::VkMat(w, h, c, imported.memory_view(),
+                                  sizeof(float), nullptr);
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            bool ok = false;
+            {
+              ncnn::Extractor ex = net_.create_extractor();
+              ex.set_light_mode(light_mode_);
+              if (ex.input(input_name_.c_str(), vk_in) == 0 &&
+                  ex.extract(output_name_.c_str(), out) == 0) {
+                ok = true;
+              }
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            if (ok) {
+              infer_ms =
+                  std::chrono::duration<double, std::milli>(t1 - t0).count();
+              input_source = "gpu_vk_ext_host";
+              cc.CounterAdd("ncnn.gpu_zero_copy_ext_host", 1);
+              ran_vkmat = true;
+            }
+          }
+        }
+#endif  // NCNN_VULKAN
+
+        // Path C: Zero-copy mapped ncnn::Mat view over unified/mapped memory.
+        if (!ran_vkmat) {
+          ncnn::Mat owned_fallback;
+          ncnn::Mat in =
+              make_cpu_mat(const_cast<void*>(map->data()), &owned_fallback);
+          const auto t0 = std::chrono::steady_clock::now();
+          ncnn::Extractor ex = net_.create_extractor();
+          ex.set_light_mode(light_mode_);
+          if (ex.input(input_name_.c_str(), in) != 0) {
+            return cc.Fail(
+                ("NcnnInfer: Extractor::input failed for blob '" + input_name_ +
+                 "'")
+                    .c_str());
+          }
+          if (ex.extract(output_name_.c_str(), out) != 0) {
+            return cc.Fail(
+                ("NcnnInfer: Extractor::extract failed for blob '" +
+                 output_name_ + "'")
+                    .c_str());
+          }
+          const auto t1 = std::chrono::steady_clock::now();
+          infer_ms =
+              std::chrono::duration<double, std::milli>(t1 - t0).count();
+          input_source = "gpu_host_map";
+          cc.CounterAdd("ncnn.gpu_host_map_view", 1);
+        }
+      }
+    } else
+#endif  // LMFLOW_NCNN_HAS_GPU_BUFFER
+    {
+      LMFlowBuffer buf{};
+      if (!pkt.AsBuffer(&buf)) {
+        return cc.Fail("NcnnInfer: input 0 must be a Buffer or GpuBuffer");
+      }
+      if (buf.device != LMFLOW_DEVICE_CPU) {
+        return cc.Fail("NcnnInfer: only CPU buffers are supported on input 0");
+      }
+      if (buf.dtype != LMFLOW_DTYPE_F32) {
+        return cc.Fail("NcnnInfer: input buffer must have dtype F32");
+      }
+      if (!buf.data) {
+        return cc.Fail("NcnnInfer: input buffer data pointer is null");
+      }
+      if (const char* err =
+              parse_shape(static_cast<int>(buf.ndim), buf.shape)) {
+        return cc.Fail(err);
+      }
+
+      ncnn::Mat owned_fallback;
+      ncnn::Mat in = make_cpu_mat(buf.data, &owned_fallback);
+      const auto t0 = std::chrono::steady_clock::now();
+      ncnn::Extractor ex = net_.create_extractor();
+      ex.set_light_mode(light_mode_);
+      if (ex.input(input_name_.c_str(), in) != 0) {
+        return cc.Fail(
+            ("NcnnInfer: Extractor::input failed for blob '" + input_name_ +
+             "'")
+                .c_str());
+      }
+      if (ex.extract(output_name_.c_str(), out) != 0) {
+        return cc.Fail(
+            ("NcnnInfer: Extractor::extract failed for blob '" + output_name_ +
+             "'")
+                .c_str());
+      }
+      const auto t1 = std::chrono::steady_clock::now();
+      infer_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     }
-    const auto t1 = std::chrono::steady_clock::now();
-    const double infer_ms =
-        std::chrono::duration<double, std::milli>(t1 - t0).count();
 
     if (out.empty() || out.dims < 1 || out.dims > 4) {
       return cc.Fail(
@@ -350,6 +747,7 @@ class NcnnInferKernel : public lmflow::Kernel {
     out_pkt.SetMetadata("ncnn.model_loads", model_loads_);
     out_pkt.SetMetadata("ncnn.input_blob", input_name_.c_str());
     out_pkt.SetMetadata("ncnn.output_blob", output_name_.c_str());
+    out_pkt.SetMetadata("ncnn.input_source", input_source);
 
     int64_t frame_idx = 0;
     if (pkt.Metadata("frame_index", &frame_idx)) {
@@ -365,6 +763,10 @@ class NcnnInferKernel : public lmflow::Kernel {
   lmflow::Status Shutdown(lmflow::Context& /*cc*/) override {
     net_.clear();
     loaded_ = false;
+#if NCNN_VULKAN
+    vkdev_ = nullptr;
+    ext_host_align_ = 0;
+#endif
     return lmflow::Status::Ok();
   }
 
@@ -382,6 +784,10 @@ class NcnnInferKernel : public lmflow::Kernel {
   bool light_mode_ = true;
   bool keep_batch_dim_ = false;
   std::string active_backend_ = "cpu";
+#if NCNN_VULKAN
+  const ncnn::VulkanDevice* vkdev_ = nullptr;
+  uint64_t ext_host_align_ = 0;
+#endif
   int64_t model_loads_ = 0;
   std::atomic<int64_t> inferences_{0};
 };
