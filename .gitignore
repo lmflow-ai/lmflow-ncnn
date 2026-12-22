@@ -1,6 +1,10 @@
 build/
 build-*/
 .cache/
+.deps/
+.cxx/
+.gradle/
+local.properties
 __pycache__/
 *.pyc
 *.o
@@ -8,3 +12,4 @@ __pycache__/
 *.dylib
 *.dll
 *.a
+*.apk

@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">LMFlow YOLOv8n</string>
+    <string name="btn_backend_cpu">Backend: CPU</string>
+    <string name="btn_backend_vulkan">Backend: Vulkan</string>
+    <string name="btn_size_320">Size: 320px</string>
+    <string name="btn_size_640">Size: 640px</string>
+    <string name="btn_flip_camera">Flip Cam</string>
+    <string name="btn_reset_graph">Graph Reset</string>
+    <string name="camera_permission_rationale">Camera permission is required to run real-time LMFlow + NCNN YOLOv8n inference.</string>
+</resources>

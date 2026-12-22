@@ -123,6 +123,22 @@ Measured on a physical Android `arm64-v8a` mobile device (8-core ARMv9 CPU `4x2.
 
 > Tiny sub-millisecond models are dispatch-latency bound on mobile Vulkan (prefer CPU `num_threads: 4`); once compute density reaches ~1+ GFLOPs (`224x224`), mobile Vulkan FP16 outperforms single-core CPU by **1.36x** and Vulkan FP32 by **1.47x** while offloading CPU cores for audio/post-processing nodes.
 
+## Android Flagship Demo: Real-Time YOLOv8n Vision App
+
+See [`examples/android/yolov8_ncnn/`](examples/android/yolov8_ncnn/README.md) for a complete, self-contained Android (`arm64-v8a`) CameraX object detection application combining zero-copy `ImageProxy` ingress, timestamp-synchronized LMFlow DAG fan-out/join, the unmodified `NcnnInfer` kernel running **YOLOv8n** (COCO 80 classes), live **CPU 4T ↔ Vulkan FP16** switching, **320px ↔ 640px** resolution switching, and warm `Graph::reset()` weight reuse.
+
+```bash
+cd examples/android/yolov8_ncnn
+./gradlew assembleDebug
+adb install -r -g app/build/outputs/apk/debug/app-debug.apk
+```
+
+Measured end-to-end on a physical Android `arm64-v8a` device (Adreno 840 Vulkan GPU, cold launch 197 ms, zero frame drops):
+- **CPU 4T (FP16) · `256x320`**: `29.4 FPS` (`Infer 8.7–10.0 ms`)
+- **Vulkan FP16 · `256x320`**: `29.9 FPS` (`Infer 9.2 ms`)
+- **Vulkan FP16 · `480x640`**: `29.5 FPS` (`Infer 17.1 ms`, ~21% faster than CPU 4T at `640px`)
+- **CPU 4T (FP16) · `480x640`**: `30.0 FPS` (`Infer 20.9–21.9 ms`)
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).

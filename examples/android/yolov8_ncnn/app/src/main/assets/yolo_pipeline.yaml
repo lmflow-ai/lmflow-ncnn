@@ -1,0 +1,54 @@
+# LMFlow v0.7.0 + lmflow-ncnn Real-Time YOLOv8n Object Detection Pipeline
+#
+# DAG topology:
+#   camera_rgba -> preprocess (zero-copy RGBA -> upright rotated letterbox F32 [3, H, W])
+#                   |---> input_tensor -> infer (lmflow-ncnn NcnnInfer: CPU 4T or Vulkan FP16) -> raw_output --#                   ---> frame_meta (exact upright dimensions & letterbox transform) -------------------------> postprocess (DFL + NMS) -> detections_json
+
+executors:
+  - name: vision_pool
+    type: ThreadPoolExecutor
+    num_threads: 2
+
+max_queue_size: 4
+max_queued_packets: 4
+buffer_pool_max_bytes: 20971520
+stats: full
+
+nodes:
+  - name: preprocess
+    kernel: YoloPreprocessKernel
+    executor: vision_pool
+    input_ports: [camera_rgba]
+    output_ports: [input_tensor, frame_meta]
+    options:
+      target_size: __TARGET_SIZE__
+
+  - name: infer
+    kernel: NcnnInfer
+    executor: vision_pool
+    input_ports: [input_tensor]
+    output_ports: [raw_output]
+    options:
+      param_path: "__PARAM_PATH__"
+      bin_path: "__BIN_PATH__"
+      input_name: "in0"
+      output_name: "out0"
+      num_threads: 4
+      use_vulkan: __USE_VULKAN__
+      vulkan_fallback_cpu: true
+      use_fp16_storage: true
+      use_cooperative_matrix: false
+      use_subgroup_ops: true
+
+  - name: postprocess
+    kernel: YoloDecodeKernel
+    executor: vision_pool
+    input_ports: [raw_output, frame_meta]
+    output_ports: [detections_json]
+    options:
+      score_threshold: 0.30
+      nms_threshold: 0.45
+      max_detections: 25
+
+input_ports: [camera_rgba]
+output_ports: [detections_json]
