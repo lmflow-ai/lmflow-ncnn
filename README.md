@@ -28,6 +28,8 @@ Verified via `LMFLOW_KERNEL_PATH=build lmflow kernels --json --contracts`:
 | `use_vulkan` | bool | `false` | Enable NCNN Vulkan compute when built with `NCNN_VULKAN` |
 | `vulkan_fallback_cpu` | bool | `false` | Fall back to CPU if `use_vulkan: true` finds no Vulkan GPU |
 | `use_fp16_storage` | bool | `false` | Enable NCNN FP16 packed/storage/arithmetic execution |
+| `use_cooperative_matrix` | bool | `false` | Enable Vulkan `VK_KHR_cooperative_matrix` shaders (disabled by default for mobile Vulkan driver portability; some mobile ARM Mali Vulkan LLVM backends abort on NCNN cooperative-matrix SPIR-V) |
+| `use_subgroup_ops` | bool | `true` | Enable Vulkan subgroup ops in NCNN compute shaders |
 | `light_mode` | bool | `true` | Enable NCNN `Extractor` intermediate buffer recycling |
 | `keep_batch_dim` | bool | `false` | Preserve leading batch `1` dim on output when input is 4D |
 
@@ -68,6 +70,8 @@ cmake --build build-android-arm64 --parallel
 
 Then link `lmflow_ncnn_static` into your Android JNI library and call `lmflow_ncnn::RegisterAllKernels()` (or let static constructors register the kernels automatically).
 
+> **NDK libc++ ABI note**: Prebuilt Tencent `ncnn-20261020-android-vulkan.zip` archives link `libglslang.a` built with NDK r28+/r29 libc++ (`std::__ndk1::__hash_memory`). When targeting NDK r27c, build NCNN from `ncnn-20261020-full-source.zip` with the same NDK toolchain (`-DNCNN_VULKAN=ON -DNCNN_DISABLE_RTTI=OFF -DNCNN_DISABLE_EXCEPTION=OFF`).
+
 ## Same-YAML Python Prototype -> Native CLI Workflow
 
 Run the exact same [`pipelines/edge_classify.yaml`](pipelines/edge_classify.yaml) with zero edits via both `pylmflow` (`lmflow.load_plugin()` + `lmflow.Graph.from_yaml()`) and the native `lmflow` CLI:
@@ -97,6 +101,27 @@ python3 benchmarks/run_benchmark.py \
 | `serial_1x1` (`1 x 1`, `max_in_flight=1`) | 326.27 | 392.3 | 2.158 | 2.803 | 65.5 |
 | `serial_1x4` (`1 x 4`, `max_in_flight=1`) | 287.06 | 445.9 | 1.964 | 2.292 | 66.4 |
 | `parallel_4x1` (`4 x 1`, `max_in_flight=4`) | 181.89 | **703.7** (1.79x) | 4.108 | 6.661 | 114.2 |
+
+### Physical Android `arm64-v8a` Benchmark (8-Core ARMv9 + ARM Mali Mobile GPU)
+
+Measured on a physical Android `arm64-v8a` mobile device (8-core ARMv9 CPU `4x2.6 GHz + 4x2.0 GHz`, ARM Mali unified-memory GPU with Vulkan compute) linking prebuilt `lmflow-v0.7.0-android-arm64` + NCNN `20261020` (Vulkan enabled, compiled with NDK r27c `c++_static`):
+
+- `ncnn_plugin_test`: **ALL PASSED** on-device — 3D/4D parity (`max_abs_err = 7.15e-07`), Vulkan hardware GPU auto-selection, and `Graph::reset()` resident weight reuse (`run1 loads=1`, `run2 loads=0`).
+- Numerical parity across all backends on both models: identical Top-1 class; `vk_fp32 max_abs_diff <= 6.7e-08`, `vk_fp16 max_abs_diff <= 1.0e-04` vs CPU FP32.
+
+| Workload | Backend / Config | Frames | Wall Time (ms) | Throughput (FPS) | Avg `infer_ms` | Max Abs Diff vs CPU |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Edge ConvNet `128x128` | CPU 1 thread | 80 | 164.39 | 486.6 | 1.96 | 0 |
+| Edge ConvNet `128x128` | CPU 4 threads | 80 | 62.63 | **1277.3** | 0.72 | 0 |
+| Edge ConvNet `128x128` | Mobile Vulkan FP16 | 80 | 749.13 | 106.8 | 8.93 | `1.02e-04` |
+| Edge ConvNet `224x224` | CPU 4 threads | 40 | 108.19 | **369.7** | 2.60 | 0 |
+| Edge ConvNet `224x224` | Mobile Vulkan FP16 | 40 | 634.77 | 63.0 | 15.65 | `4.27e-05` |
+| Heavy 6-Conv (~1.3 GFLOPs, 6.8 MB) `224x224` | CPU 1 thread | 40 | 1955.16 | 20.5 | 48.67 | 0 |
+| Heavy 6-Conv (~1.3 GFLOPs, 6.8 MB) `224x224` | CPU 4 threads | 40 | 722.01 | **55.4** | 17.88 | 0 |
+| Heavy 6-Conv (~1.3 GFLOPs, 6.8 MB) `224x224` | Mobile Vulkan FP32 | 40 | 2112.71 | 18.9 | 51.75 | `7.45e-09` |
+| Heavy 6-Conv (~1.3 GFLOPs, 6.8 MB) `224x224` | Mobile Vulkan FP16 | 40 | **1436.39** | **27.9** (1.36x CPU-1T, 1.47x VK-FP32) | 34.71 | `3.08e-05` |
+
+> Tiny sub-millisecond models are dispatch-latency bound on mobile Vulkan (prefer CPU `num_threads: 4`); once compute density reaches ~1+ GFLOPs (`224x224`), mobile Vulkan FP16 outperforms single-core CPU by **1.36x** and Vulkan FP32 by **1.47x** while offloading CPU cores for audio/post-processing nodes.
 
 ## License
 

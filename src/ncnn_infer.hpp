@@ -130,6 +130,8 @@ class NcnnInferKernel : public lmflow::Kernel {
     const int vulkan_device_index =
         static_cast<int>(cc.OptionI64("vulkan_device_index", -1));
     use_fp16_ = cc.OptionBool("use_fp16_storage", false);
+    const bool use_coop_matrix = cc.OptionBool("use_cooperative_matrix", false);
+    const bool use_subgroup_ops = cc.OptionBool("use_subgroup_ops", true);
     light_mode_ = cc.OptionBool("light_mode", true);
     keep_batch_dim_ = cc.OptionBool("keep_batch_dim", false);
 
@@ -140,6 +142,8 @@ class NcnnInferKernel : public lmflow::Kernel {
     net_.opt.use_fp16_packed = use_fp16_;
     net_.opt.use_fp16_storage = use_fp16_;
     net_.opt.use_fp16_arithmetic = use_fp16_;
+    net_.opt.use_cooperative_matrix = use_coop_matrix;
+    net_.opt.use_subgroup_ops = use_subgroup_ops;
 
     active_backend_ = "cpu";
     if (use_vulkan_requested_) {
