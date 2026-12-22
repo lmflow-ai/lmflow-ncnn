@@ -22,14 +22,37 @@
 namespace lmflow_ncnn {
 
 #if NCNN_VULKAN
-inline int EnsureVulkanReady() {
+inline int EnsureVulkanDevice(int requested_index) {
   static std::once_flag once;
   static int gpu_count = 0;
+  static int best_hardware_gpu = -1;
   std::call_once(once, []() {
-    ncnn::create_gpu_instance();
+    if (ncnn::create_gpu_instance() != 0) {
+      gpu_count = 0;
+      best_hardware_gpu = -1;
+      return;
+    }
     gpu_count = ncnn::get_gpu_count();
+    uint32_t best_score = 0;
+    for (int i = 0; i < gpu_count; ++i) {
+      const ncnn::GpuInfo& info = ncnn::get_gpu_info(i);
+      // NCNN GpuInfo::type(): 0=discrete, 1=integrated, 2=virtual, 3=cpu.
+      // Skip virtual/software Vulkan adapters (e.g. VM paravirtual GPUs or
+      // lavapipe) during auto-selection; explicit vulkan_device_index can
+      // still opt in.
+      if (info.type() == 0 || info.type() == 1) {
+        const uint32_t score = info.rough_score();
+        if (best_hardware_gpu < 0 || score > best_score) {
+          best_hardware_gpu = i;
+          best_score = score;
+        }
+      }
+    }
   });
-  return gpu_count;
+  if (requested_index >= 0) {
+    return requested_index < gpu_count ? requested_index : -1;
+  }
+  return best_hardware_gpu;
 }
 #endif
 
@@ -86,6 +109,8 @@ class NcnnInferKernel : public lmflow::Kernel {
     num_threads_ = static_cast<int>(threads);
     use_vulkan_requested_ = cc.OptionBool("use_vulkan", false);
     vulkan_fallback_cpu_ = cc.OptionBool("vulkan_fallback_cpu", false);
+    const int vulkan_device_index =
+        static_cast<int>(cc.OptionI64("vulkan_device_index", -1));
     use_fp16_ = cc.OptionBool("use_fp16_storage", false);
     light_mode_ = cc.OptionBool("light_mode", true);
     keep_batch_dim_ = cc.OptionBool("keep_batch_dim", false);
@@ -101,14 +126,15 @@ class NcnnInferKernel : public lmflow::Kernel {
     active_backend_ = "cpu";
     if (use_vulkan_requested_) {
 #if NCNN_VULKAN
-      const int gpus = EnsureVulkanReady();
-      if (gpus > 0) {
+      const int gpu_idx = EnsureVulkanDevice(vulkan_device_index);
+      if (gpu_idx >= 0) {
+        net_.set_vulkan_device(gpu_idx);
         net_.opt.use_vulkan_compute = true;
         active_backend_ = "vulkan";
       } else if (!vulkan_fallback_cpu_) {
         return cc.Fail(
-            "NcnnInfer: use_vulkan=true requested but no Vulkan GPU device was "
-            "found (set vulkan_fallback_cpu=true to fall back to CPU)");
+            "NcnnInfer: use_vulkan=true requested but no physical Vulkan GPU "
+            "device was found (set vulkan_fallback_cpu=true to fall back to CPU)");
       }
 #else
       if (!vulkan_fallback_cpu_) {

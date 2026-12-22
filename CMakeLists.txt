@@ -31,6 +31,17 @@ endif()
 
 find_package(ncnn CONFIG REQUIRED)
 
+# Prebuilt Android NCNN archives propagate -fno-rtti;-fno-exceptions via
+# INTERFACE_COMPILE_OPTIONS, which conflicts with lmflow/flow.hpp typeid() usage.
+# Strip those flags from consumers while linking against the prebuilt archive.
+if(TARGET ncnn)
+  get_target_property(_ncnn_iface_opts ncnn INTERFACE_COMPILE_OPTIONS)
+  if(_ncnn_iface_opts)
+    list(REMOVE_ITEM _ncnn_iface_opts "-fno-rtti" "-fno-exceptions")
+    set_target_properties(ncnn PROPERTIES INTERFACE_COMPILE_OPTIONS "${_ncnn_iface_opts}")
+  endif()
+endif()
+
 function(lmflow_ncnn_apply_warnings target_name)
   if(MSVC)
     target_compile_options(${target_name} PRIVATE /W4 /WX)
