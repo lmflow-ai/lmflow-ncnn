@@ -64,7 +64,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          brew install ncnn
+          brew install ncnn libomp
 
       - name: Configure and build plugin + static lib + C++ tests
         shell: bash
@@ -138,6 +138,7 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-26 \
+            -DANDROID_CPP_FEATURES="rtti exceptions" \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_FIND_ROOT_PATH="$PWD/.cache/lmflow-android;$PWD/.cache/ncnn-android" \
             -Dlmflow_DIR="$PWD/.cache/lmflow-android/lib/cmake/lmflow" \

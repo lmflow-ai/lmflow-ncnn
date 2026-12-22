@@ -14,6 +14,21 @@ if(CMAKE_CROSSCOMPILING)
 endif()
 
 find_package(lmflow CONFIG REQUIRED)
+
+# Homebrew ncnn on macOS links OpenMP::OpenMP_CXX via keg-only libomp,
+# which AppleClang does not discover automatically without explicit hints.
+if(APPLE AND NOT OpenMP_CXX_FOUND)
+  find_path(_LMFLOW_LIBOMP_INC omp.h
+    HINTS /opt/homebrew/opt/libomp/include /usr/local/opt/libomp/include)
+  find_library(_LMFLOW_LIBOMP_LIB omp
+    HINTS /opt/homebrew/opt/libomp/lib /usr/local/opt/libomp/lib)
+  if(_LMFLOW_LIBOMP_INC AND _LMFLOW_LIBOMP_LIB)
+    set(OpenMP_CXX_FLAGS "-Xpreprocessor -fopenmp -I${_LMFLOW_LIBOMP_INC}" CACHE STRING "" FORCE)
+    set(OpenMP_CXX_LIB_NAMES "omp" CACHE STRING "" FORCE)
+    set(OpenMP_omp_LIBRARY "${_LMFLOW_LIBOMP_LIB}" CACHE FILEPATH "" FORCE)
+  endif()
+endif()
+
 find_package(ncnn CONFIG REQUIRED)
 
 function(lmflow_ncnn_apply_warnings target_name)
@@ -40,6 +55,10 @@ if(LMFLOW_NCNN_BUILD_STATIC)
     target_link_libraries(lmflow_ncnn_static PUBLIC lmflow::plugin ncnn)
   endif()
   set_target_properties(lmflow_ncnn_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  if(ANDROID)
+    # lmflow/flow.hpp uses typeid() for custom packet type registration.
+    target_compile_options(lmflow_ncnn_static PRIVATE -frtti)
+  endif()
   lmflow_ncnn_apply_warnings(lmflow_ncnn_static)
 endif()
 

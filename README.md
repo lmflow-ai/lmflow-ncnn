@@ -60,7 +60,7 @@ ctest --test-dir build --output-on-failure
 ```bash
 cmake -S . -B build-android-arm64 \
   -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
-  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DCMAKE_BUILD_TYPE=Release \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DANDROID_CPP_FEATURES="rtti exceptions" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_FIND_ROOT_PATH="$PWD/.cache/lmflow-android;$PWD/.cache/ncnn-android" \
   -DLMFLOW_NCNN_BUILD_SHARED_PLUGIN=OFF -DLMFLOW_NCNN_BUILD_STATIC=ON -DLMFLOW_NCNN_BUILD_TESTS=OFF
 cmake --build build-android-arm64 --parallel
