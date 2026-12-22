@@ -22,6 +22,28 @@
 namespace lmflow_ncnn {
 
 #if NCNN_VULKAN
+inline bool IsVirtualOrSoftwareGpu(const ncnn::GpuInfo& info) {
+  // NCNN GpuInfo::type(): 0=discrete, 1=integrated, 2=virtual, 3=cpu.
+  if (info.type() != 0 && info.type() != 1) {
+    return true;
+  }
+  const char* raw_name = info.device_name();
+  if (!raw_name) return true;
+  std::string lower(raw_name);
+  for (char& ch : lower) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  // MoltenVK on macOS VMs reports "Apple Paravirtual device" as integrated
+  // (type=1) due to unified memory even though VM paravirtual Metal compute
+  // is unsupported; exclude paravirtual/software renderers from auto-select.
+  return lower.find("paravirtual") != std::string::npos ||
+         lower.find("llvmpipe") != std::string::npos ||
+         lower.find("lavapipe") != std::string::npos ||
+         lower.find("swiftshader") != std::string::npos ||
+         lower.find("software") != std::string::npos ||
+         lower.find("basic render") != std::string::npos;
+}
+
 inline int EnsureVulkanDevice(int requested_index) {
   static std::once_flag once;
   static int gpu_count = 0;
@@ -36,11 +58,7 @@ inline int EnsureVulkanDevice(int requested_index) {
     uint32_t best_score = 0;
     for (int i = 0; i < gpu_count; ++i) {
       const ncnn::GpuInfo& info = ncnn::get_gpu_info(i);
-      // NCNN GpuInfo::type(): 0=discrete, 1=integrated, 2=virtual, 3=cpu.
-      // Skip virtual/software Vulkan adapters (e.g. VM paravirtual GPUs or
-      // lavapipe) during auto-selection; explicit vulkan_device_index can
-      // still opt in.
-      if (info.type() == 0 || info.type() == 1) {
+      if (!IsVirtualOrSoftwareGpu(info)) {
         const uint32_t score = info.rough_score();
         if (best_hardware_gpu < 0 || score > best_score) {
           best_hardware_gpu = i;

@@ -231,6 +231,7 @@ void TestKernelRunnerParityAndEdgeCases(const std::string& param_path,
     CHECK(vk.set_options_json(vk_opts.c_str()).ok());
     CHECK(vk.initialize().ok());
     CHECK(vk.shutdown().ok());
+    std::cout << "[PASS] Vulkan auto-selection / CPU fallback" << std::endl;
   }
 }
 
