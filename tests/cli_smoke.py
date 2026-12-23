@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import os
+import pathlib
 import subprocess
 import sys
 
@@ -48,8 +49,8 @@ def run_pipeline(args):
         "--trace", trace_json,
         "--diag-dot", dot_path,
         "--",
-        f"param_path={args.param}",
-        f"bin_path={args.bin}",
+        f"param_path={pathlib.Path(args.param).as_posix()}",
+        f"bin_path={pathlib.Path(args.bin).as_posix()}",
         "num_frames=8",
         "height=16",
         "width=16",
@@ -58,7 +59,7 @@ def run_pipeline(args):
         "ncnn_threads=2",
         "use_vulkan=false",
         "vulkan_fallback_cpu=false",
-        f"output_path={out_jsonl}",
+        f"output_path={pathlib.Path(out_jsonl).as_posix()}",
     ]
     res = subprocess.run(cmd, check=True, capture_output=True, text=True, env=env)
     summary = json.loads(res.stdout)
