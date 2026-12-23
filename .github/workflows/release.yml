@@ -103,7 +103,7 @@ jobs:
               -DNCNN_BUILD_BENCHMARK=OFF \
               -DNCNN_BUILD_TESTS=OFF \
               -DCMAKE_INSTALL_PREFIX="$PWD/.cache/ncnn"
-            cmake --build /tmp/ncnn-build --parallel
+            cmake --build /tmp/ncnn-build --parallel "$(nproc)"
             cmake --install /tmp/ncnn-build
             rm -rf /tmp/ncnn-src.zip /tmp/ncnn-src /tmp/ncnn-build
           fi
