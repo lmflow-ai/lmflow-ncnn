@@ -89,7 +89,12 @@ jobs:
             curl -fsSL -o /tmp/ncnn-src.zip \
               "https://github.com/Tencent/ncnn/releases/download/${NCNN_TAG}/ncnn-${NCNN_TAG}-full-source.zip"
             unzip -q /tmp/ncnn-src.zip -d /tmp/ncnn-src
-            cmake -S "/tmp/ncnn-src/ncnn-${NCNN_TAG}-full-source" -B /tmp/ncnn-build \
+            if [ -f /tmp/ncnn-src/CMakeLists.txt ]; then
+              NCNN_SRC=/tmp/ncnn-src
+            else
+              NCNN_SRC=$(dirname "$(find /tmp/ncnn-src -maxdepth 2 -name CMakeLists.txt | head -n 1)")
+            fi
+            cmake -S "$NCNN_SRC" -B /tmp/ncnn-build \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
               -DNCNN_VULKAN=OFF \
