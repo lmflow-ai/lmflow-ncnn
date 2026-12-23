@@ -271,7 +271,7 @@ void TestGraphResetReusesModelWeights(const std::string& param_path,
       "  - name: classify\n"
       "    kernel: TopKClassify\n"
       "    options:\n"
-      "      output_path: \"" + out_file.string() + "\"\n"
+      "      output_path: \"" + out_file.generic_string() + "\"\n"
       "    input_ports: [logits]\n"
       "    output_ports: [results]\n"
       "  - name: sink\n"
@@ -449,8 +449,8 @@ int main(int argc, char** argv) {
     std::cerr << "Usage: ncnn_plugin_test <param_path> <bin_path>" << std::endl;
     return 2;
   }
-  const std::string param_path = argv[1];
-  const std::string bin_path = argv[2];
+  const std::string param_path = std::filesystem::path(argv[1]).generic_string();
+  const std::string bin_path = std::filesystem::path(argv[2]).generic_string();
 
   TestKernelRunnerParityAndEdgeCases(param_path, bin_path);
   TestGraphResetReusesModelWeights(param_path, bin_path);
