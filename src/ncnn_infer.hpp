@@ -84,6 +84,7 @@ inline int EnsureVulkanDevice(int requested_index) {
   return best_hardware_gpu;
 }
 
+#if !defined(__APPLE__)
 inline uint64_t QueryExtHostPointerAlignment(const ncnn::VulkanDevice* vkdev) {
   if (!vkdev || !vkdev->info.support_VK_EXT_external_memory_host() ||
       !vkdev->vkGetMemoryHostPointerPropertiesEXT ||
@@ -248,6 +249,14 @@ class ScopedVkExtHostBuffer {
   VkDeviceMemory memory_ = VK_NULL_HANDLE;
   ncnn::VkBufferMemory buf_mem_{};
 };
+#else
+// Homebrew macOS builds libncnn.dylib with hidden visibility for internal
+// ncnn::vk* symbols (and MoltenVK does not expose VK_EXT_external_memory_host).
+// Apple Silicon unified memory still uses Path C (zero-copy HostMapGuard).
+inline uint64_t QueryExtHostPointerAlignment(const ncnn::VulkanDevice*) {
+  return 0;
+}
+#endif  // !defined(__APPLE__)
 #endif  // NCNN_VULKAN
 
 class NcnnInferKernel : public lmflow::Kernel {
@@ -563,7 +572,7 @@ class NcnnInferKernel : public lmflow::Kernel {
               "NcnnInfer: mapped GpuBuffer smaller than tensor shape");
         }
 
-#if NCNN_VULKAN
+#if NCNN_VULKAN && !defined(__APPLE__)
         // Path B: Cross-device zero-copy VK_EXT_external_memory_host -> VkMat.
         if (active_backend_ == "vulkan" && vkdev_ != nullptr &&
             vkmat_contiguous && ext_host_align_ > 0) {
@@ -608,7 +617,7 @@ class NcnnInferKernel : public lmflow::Kernel {
             }
           }
         }
-#endif  // NCNN_VULKAN
+#endif  // NCNN_VULKAN && !defined(__APPLE__)
 
         // Path C: Zero-copy mapped ncnn::Mat view over unified/mapped memory.
         if (!ran_vkmat) {
