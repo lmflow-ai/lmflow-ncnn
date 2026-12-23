@@ -321,7 +321,7 @@ class NcnnInferKernel : public lmflow::Kernel {
     num_threads_ = static_cast<int>(threads);
     use_vulkan_requested_ = cc.OptionBool("use_vulkan", false);
     vulkan_fallback_cpu_ = cc.OptionBool("vulkan_fallback_cpu", false);
-    const int vulkan_device_index =
+    [[maybe_unused]] const int vulkan_device_index =
         static_cast<int>(cc.OptionI64("vulkan_device_index", -1));
     use_fp16_ = cc.OptionBool("use_fp16_storage", false);
     const bool use_coop_matrix = cc.OptionBool("use_cooperative_matrix", false);
@@ -485,7 +485,7 @@ class NcnnInferKernel : public lmflow::Kernel {
           static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
       const uint64_t required_bytes =
           plane_elems * static_cast<uint64_t>(c) * sizeof(float);
-      const bool vkmat_contiguous =
+      [[maybe_unused]] const bool vkmat_contiguous =
           (mat_dims < 3) || (c == 1) || ((plane_elems % 4) == 0);
       bool ran_vkmat = false;
 
