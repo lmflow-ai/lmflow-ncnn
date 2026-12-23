@@ -47,18 +47,34 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y patchelf
 
+      - name: Cache prebuilt LMFlow SDK (${{ env.LMFLOW_TAG }})
+        id: cache-lmflow-sdk
+        uses: actions/cache@v4
+        with:
+          path: .cache/lmflow-sdk
+          key: lmflow-sdk-${{ matrix.target }}-${{ env.LMFLOW_TAG }}
+
       - name: Download prebuilt LMFlow SDK (${{ env.LMFLOW_TAG }})
+        if: steps.cache-lmflow-sdk.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
           ASSET="lmflow-${LMFLOW_TAG}-${{ matrix.target }}.tar.gz"
           mkdir -p .cache/lmflow-sdk
-          curl -fsSL "https://github.com/${LMFLOW_REPO}/releases/download/${LMFLOW_TAG}/${ASSET}" \
+          curl -fsSL --retry 5 --retry-delay 3 "https://github.com/${LMFLOW_REPO}/releases/download/${LMFLOW_TAG}/${ASSET}" \
             | tar -xz -C .cache/lmflow-sdk --strip-components=1
           .cache/lmflow-sdk/bin/lmflow --version
 
-      - name: Install NCNN (Linux x86_64 prebuilt / aarch64 source)
+      - name: Cache NCNN (Linux)
         if: runner.os == 'Linux'
+        id: cache-ncnn
+        uses: actions/cache@v4
+        with:
+          path: .cache/ncnn
+          key: ncnn-${{ matrix.target }}-${{ env.NCNN_TAG }}
+
+      - name: Install NCNN (Linux x86_64 prebuilt / aarch64 source)
+        if: runner.os == 'Linux' && steps.cache-ncnn.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -130,12 +146,14 @@ jobs:
             "${SEARCH_ARGS[@]}" \
             --kernels "NcnnInfer,SyntheticTensorSource,TopKClassify" \
             --out-dir dist
-          rm -rf .cache/ncnn build
+          rm -rf build
+          if [ -d .cache/ncnn ]; then mv .cache/ncnn .cache/ncnn.hidden; fi
           ARCHIVE=$(ls -1 dist/*.tar.gz | head -n 1)
           python3 scripts/package_plugin.py \
             --verify-archive "$ARCHIVE" \
             --verify-cli ".cache/lmflow-sdk/bin/lmflow" \
             --kernels "NcnnInfer,SyntheticTensorSource,TopKClassify"
+          if [ -d .cache/ncnn.hidden ]; then mv .cache/ncnn.hidden .cache/ncnn; fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -148,18 +166,38 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Cache prebuilt LMFlow android-arm64 SDK
+        id: cache-lmflow-android
+        uses: actions/cache@v4
+        with:
+          path: .cache/lmflow-android
+          key: lmflow-sdk-android-arm64-${{ env.LMFLOW_TAG }}
+
+      - name: Cache NCNN android-vulkan
+        id: cache-ncnn-android
+        uses: actions/cache@v4
+        with:
+          path: .cache/ncnn-android
+          key: ncnn-android-arm64-${{ env.NCNN_TAG }}
+
       - name: Download prebuilt LMFlow android-arm64 SDK & NCNN android-vulkan
+        if: steps.cache-lmflow-android.outputs.cache-hit != 'true' || steps.cache-ncnn-android.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p .cache/lmflow-android .cache/ncnn-android
-          curl -fsSL "https://github.com/${LMFLOW_REPO}/releases/download/${LMFLOW_TAG}/lmflow-${LMFLOW_TAG}-android-arm64.tar.gz" \
-            | tar -xz -C .cache/lmflow-android --strip-components=1
-          curl -fsSL -o /tmp/ncnn-android.zip \
-            "https://github.com/Tencent/ncnn/releases/download/${NCNN_TAG}/ncnn-${NCNN_TAG}-android-vulkan.zip"
-          unzip -q /tmp/ncnn-android.zip -d /tmp/ncnn-android-extract
-          mv /tmp/ncnn-android-extract/ncnn-${NCNN_TAG}-android-vulkan/arm64-v8a/* .cache/ncnn-android/
-          rm -rf /tmp/ncnn-android.zip /tmp/ncnn-android-extract
+          if [ "${{ steps.cache-lmflow-android.outputs.cache-hit }}" != "true" ]; then
+            mkdir -p .cache/lmflow-android
+            curl -fsSL --retry 5 --retry-delay 3 "https://github.com/${LMFLOW_REPO}/releases/download/${LMFLOW_TAG}/lmflow-${LMFLOW_TAG}-android-arm64.tar.gz" \
+              | tar -xz -C .cache/lmflow-android --strip-components=1
+          fi
+          if [ "${{ steps.cache-ncnn-android.outputs.cache-hit }}" != "true" ]; then
+            mkdir -p .cache/ncnn-android
+            curl -fsSL --retry 5 --retry-delay 3 -o /tmp/ncnn-android.zip \
+              "https://github.com/Tencent/ncnn/releases/download/${NCNN_TAG}/ncnn-${NCNN_TAG}-android-vulkan.zip"
+            unzip -q /tmp/ncnn-android.zip -d /tmp/ncnn-android-extract
+            mv /tmp/ncnn-android-extract/ncnn-${NCNN_TAG}-android-vulkan/arm64-v8a/* .cache/ncnn-android/
+            rm -rf /tmp/ncnn-android.zip /tmp/ncnn-android-extract
+          fi
 
       - name: Cross-compile and package liblmflow_ncnn_static.a
         env:
