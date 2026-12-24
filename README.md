@@ -1,5 +1,10 @@
 # lmflow-ncnn
 
+[![Release](https://img.shields.io/github/v/release/lmflow-ai/lmflow-ncnn?style=flat-square&color=14b8a6)](https://github.com/lmflow-ai/lmflow-ncnn/releases)
+[![CI](https://github.com/lmflow-ai/lmflow-ncnn/actions/workflows/ci.yml/badge.svg)](https://github.com/lmflow-ai/lmflow-ncnn/actions/workflows/ci.yml)
+[![ABI](https://img.shields.io/badge/ABI-Core%20v6%20%C2%B7%20Plugin%20v3-0f172a?style=flat-square)](https://github.com/lmflow-ai/lmflow/blob/main/docs/kernel-plugins.md)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
+
 Out-of-tree **Plugin ABI v3** edge & mobile inference plugin for [LMFlow](https://github.com/lmflow-ai/lmflow) wrapping [Tencent NCNN](https://github.com/Tencent/ncnn) — a lightweight ARM/embedded/Android counterpart to [`lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx).
 
 Zero changes to **Core ABI v6** or **Plugin ABI v3**: builds cleanly against prebuilt LMFlow `v0.7.0+` SDK tarballs (`linux-x86_64`, `macos-arm64`, `linux-aarch64`, and `android-arm64`) as both:
@@ -38,12 +43,29 @@ Verified via `LMFLOW_KERNEL_PATH=build lmflow kernels --json --contracts`:
 - Graph counters: `ncnn.model_loads` (1 on initial load, **0 on `Graph::reset()` re-runs**), `ncnn.inferences`, `ncnn.gpu_vk_ext_host_zero_copy`, `ncnn.gpu_host_map_view`, `ncnn.source_frames`, `ncnn.classified`.
 - Cross-plugin zero-copy `LMFlowGpuBuffer` (`lmflow.gpu.Buffer`) support compiles automatically when built against an LMFlow SDK that ships `<lmflow/gpu_buffer.hpp>` (`v0.8.x+`), while remaining source-compatible with `v0.7.0`/`v0.8.0` SDKs.
 
-## Quick Start (Prebuilt LMFlow SDK + Prebuilt NCNN)
+## Prebuilt Releases & Quick Install
+
+Prebuilt SHA-256 verified bundles are published on [GitHub Releases](https://github.com/lmflow-ai/lmflow-ncnn/releases) for **4 desktop/edge targets + Android `arm64-v8a`**:
+
+| Target | Artifact | Format |
+| --- | --- | --- |
+| `linux-x86_64` | `lmflow-ncnn-<tag>-linux-x86_64.tar.gz` | Shared plugin (`liblmflow_ncnn.so`) |
+| `linux-aarch64` | `lmflow-ncnn-<tag>-linux-aarch64.tar.gz` | Shared plugin (`liblmflow_ncnn.so`) |
+| `macos-arm64` | `lmflow-ncnn-<tag>-macos-arm64.tar.gz` | Shared plugin (`liblmflow_ncnn.dylib`) |
+| `windows-x86_64` | `lmflow-ncnn-<tag>-windows-x86_64.zip` | Shared plugin (`lmflow_ncnn.dll`) |
+| `android-arm64` | `lmflow-ncnn-<tag>-android-arm64.tar.gz` | Static library (`liblmflow_ncnn_static.a`) |
 
 ```bash
-# 1. Download prebuilt LMFlow v0.7.0 SDK (linux-x86_64)
+lmflow plugin install lmflow-ncnn
+lmflow kernels --json --contracts | grep NcnnInfer
+```
+
+## Build from Source (Prebuilt LMFlow SDK + Prebuilt NCNN)
+
+```bash
+# 1. Download prebuilt LMFlow v0.9.0 SDK (linux-x86_64; or run install.sh)
 mkdir -p .cache/lmflow-sdk .cache/ncnn
-curl -fsSL https://github.com/lmflow-ai/lmflow/releases/download/v0.7.0/lmflow-v0.7.0-linux-x86_64.tar.gz \
+curl -fsSL https://github.com/lmflow-ai/lmflow/releases/download/v0.9.0/lmflow-v0.9.0-linux-x86_64.tar.gz \
   | tar -xz -C .cache/lmflow-sdk --strip-components=1
 
 # 2. Download prebuilt NCNN (Ubuntu 24.04; on macOS use `brew install ncnn`)

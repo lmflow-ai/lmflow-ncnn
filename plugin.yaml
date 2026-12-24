@@ -1,26 +1,30 @@
+schema_version: 1
 name: lmflow-ncnn
-version: 0.2.0
+version: 0.2.1
+license: Apache-2.0
+repository: https://github.com/lmflow-ai/lmflow-ncnn
+description: Out-of-tree Tencent NCNN edge & mobile inference plugin (CPU + Vulkan, LMFlowGpuBuffer zero-copy) for LMFlow.
 abi:
-  core: 6
-  plugin: 3
-description: Out-of-tree NCNN edge inference plugin (NcnnInfer, SyntheticTensorSource, TopKClassify) for LMFlow
+  core_abi_version: 6
+  plugin_abi_version: 3
+  min_lmflow_version: "0.7.0"
+library_target: lmflow_ncnn
+static_library_target: lmflow_ncnn_static
 kernels:
   - name: NcnnInfer
+    summary: Loads NCNN .param/.bin weights once in Initialize, runs thread-safe ncnn::Extractor inference on CPU Buffer or LMFlowGpuBuffer with optional Vulkan compute, and preserves weights across Graph::reset().
     inputs:
-      - name: tensor
-        type: Buffer
+      - { index: 0, name: tensor, type: any, optional: false }
     outputs:
-      - name: output
-        type: Buffer
+      - { index: 0, name: output, type: Buffer, optional: false }
   - name: SyntheticTensorSource
+    summary: Deterministic synthetic CHW/NCHW tensor generator for smoke tests and benchmarks.
     inputs: []
     outputs:
-      - name: tensor
-        type: Buffer
+      - { index: 0, name: tensor, type: Buffer, optional: false }
   - name: TopKClassify
+    summary: Argmax + score/sum/L2 postprocessor emitting JSON records and optional JSONL output.
     inputs:
-      - name: logits
-        type: Buffer
+      - { index: 0, name: logits, type: Buffer, optional: false }
     outputs:
-      - name: result
-        type: Str
+      - { index: 0, name: result, type: Str, optional: false }
