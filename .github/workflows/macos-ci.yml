@@ -1,0 +1,142 @@
+name: macos-ci
+
+# Apple checks are isolated from PR CI to avoid shared-runner capacity stalls.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 19 * * *'
+  workflow_dispatch:
+    inputs:
+      lmflow_tag:
+        description: "LMFlow release tag to download the prebuilt SDK from"
+        required: false
+        default: "v0.9.0"
+
+permissions:
+  contents: read
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LMFLOW_REPO: lmflow-ai/lmflow
+  LMFLOW_TAG: ${{ github.event.inputs.lmflow_tag || 'v0.9.0' }}
+  NCNN_TAG: "20261020"
+
+jobs:
+  desktop:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64 (LMFlow SDK + NCNN)
+            os: macos-15
+            lmflow_platform: macos-arm64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache prebuilt LMFlow SDK
+        id: cache-lmflow-sdk
+        uses: actions/cache@v4
+        with:
+          path: .cache/lmflow-sdk
+          key: lmflow-sdk-${{ matrix.lmflow_platform }}-${{ env.LMFLOW_TAG }}
+
+      - name: Download prebuilt LMFlow SDK
+        if: steps.cache-lmflow-sdk.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="lmflow-${LMFLOW_TAG}-${{ matrix.lmflow_platform }}.tar.gz"
+          mkdir -p .cache/lmflow-sdk
+          curl -fsSL --retry 5 --retry-delay 3 "https://github.com/${LMFLOW_REPO}/releases/download/${LMFLOW_TAG}/${ASSET}" \
+            | tar -xz -C .cache/lmflow-sdk --strip-components=1
+          .cache/lmflow-sdk/bin/lmflow --version
+
+      - name: Cache prebuilt NCNN (Linux)
+        if: runner.os == 'Linux'
+        id: cache-ncnn
+        uses: actions/cache@v4
+        with:
+          path: .cache/ncnn
+          key: ncnn-${{ matrix.lmflow_platform }}-${{ env.NCNN_TAG }}
+
+      - name: Install prebuilt NCNN (Linux)
+        if: runner.os == 'Linux' && steps.cache-ncnn.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/ncnn
+          curl -fsSL --retry 5 --retry-delay 3 -o /tmp/ncnn.zip \
+            "https://github.com/Tencent/ncnn/releases/download/${NCNN_TAG}/ncnn-${NCNN_TAG}-ubuntu-2404.zip"
+          unzip -q /tmp/ncnn.zip -d /tmp/ncnn-extract
+          mv /tmp/ncnn-extract/ncnn-${NCNN_TAG}-ubuntu-2404/* .cache/ncnn/
+          rm -rf /tmp/ncnn.zip /tmp/ncnn-extract
+
+      - name: Cache macOS Homebrew downloads
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-ncnn-${{ runner.os }}-${{ runner.arch }}-v1
+          restore-keys: |
+            brew-ncnn-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install prebuilt NCNN (macOS Homebrew)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install ncnn libomp
+
+      - name: Configure and build plugin + static lib + C++ tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="$PWD/.cache/lmflow-sdk"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            PREFIX="$PREFIX;$PWD/.cache/ncnn"
+          else
+            PREFIX="$PREFIX;$(brew --prefix)"
+          fi
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$PREFIX"
+          cmake --build build --parallel
+
+      - name: Run KernelRunner + Graph::Reset() + CLI contracts & pipeline CTests
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctest --test-dir build --output-on-failure
+
+      - name: Run same-YAML Python parity & --trace benchmark smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY_BIN=python3
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            python3 -m venv .cache/pyvenv
+            .cache/pyvenv/bin/pip install -q "pylmflow>=0.7.0"
+            PY_BIN=.cache/pyvenv/bin/python
+          fi
+          "$PY_BIN" python/run_prototype.py \
+            --cli "$PWD/.cache/lmflow-sdk/bin/lmflow" \
+            --plugin-dir "$PWD/build" \
+            --out-dir build/parity_out
+          python3 benchmarks/run_benchmark.py \
+            --cli "$PWD/.cache/lmflow-sdk/bin/lmflow" \
+            --plugin-dir "$PWD/build" \
+            --out-dir build/bench_out \
+            --num-frames 32 \
+            --size 128
+
