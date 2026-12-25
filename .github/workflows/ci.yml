@@ -9,15 +9,21 @@ on:
       lmflow_tag:
         description: "LMFlow release tag to download the prebuilt SDK from"
         required: false
-        default: "v0.9.0"
+        default: "v0.10.0"
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   LMFLOW_REPO: lmflow-ai/lmflow
-  LMFLOW_TAG: ${{ github.event.inputs.lmflow_tag || 'v0.9.0' }}
+  LMFLOW_TAG: ${{ github.event.inputs.lmflow_tag || 'v0.10.0' }}
   NCNN_TAG: "20261020"
+  PLUGIN_KERNELS: "NcnnInfer,SyntheticTensorSource,TopKClassify"
+  CI_PACKAGE_TAG: "v0.0.0-ci"
 
 jobs:
   desktop:
@@ -30,9 +36,15 @@ jobs:
           - name: linux-x86_64 (LMFlow SDK + NCNN)
             os: ubuntu-24.04
             lmflow_platform: linux-x86_64
+          - name: linux-aarch64 (LMFlow SDK + NCNN)
+            os: ubuntu-24.04-arm
+            lmflow_platform: linux-aarch64
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install patchelf (Linux)
+        run: sudo apt-get update && sudo apt-get install -y patchelf
 
       - name: Cache prebuilt LMFlow SDK
         id: cache-lmflow-sdk
@@ -52,55 +64,55 @@ jobs:
             | tar -xz -C .cache/lmflow-sdk --strip-components=1
           .cache/lmflow-sdk/bin/lmflow --version
 
-      - name: Cache prebuilt NCNN (Linux)
-        if: runner.os == 'Linux'
+      - name: Cache NCNN (Linux)
         id: cache-ncnn
         uses: actions/cache@v4
         with:
           path: .cache/ncnn
           key: ncnn-${{ matrix.lmflow_platform }}-${{ env.NCNN_TAG }}
 
-      - name: Install prebuilt NCNN (Linux)
-        if: runner.os == 'Linux' && steps.cache-ncnn.outputs.cache-hit != 'true'
+      - name: Install NCNN (Linux x86_64 prebuilt / aarch64 source)
+        if: steps.cache-ncnn.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p .cache/ncnn
-          curl -fsSL --retry 5 --retry-delay 3 -o /tmp/ncnn.zip \
-            "https://github.com/Tencent/ncnn/releases/download/${NCNN_TAG}/ncnn-${NCNN_TAG}-ubuntu-2404.zip"
-          unzip -q /tmp/ncnn.zip -d /tmp/ncnn-extract
-          mv /tmp/ncnn-extract/ncnn-${NCNN_TAG}-ubuntu-2404/* .cache/ncnn/
-          rm -rf /tmp/ncnn.zip /tmp/ncnn-extract
-
-      - name: Cache macOS Homebrew downloads
-        if: runner.os == 'macOS'
-        uses: actions/cache@v4
-        with:
-          path: ~/Library/Caches/Homebrew
-          key: brew-ncnn-${{ runner.os }}-${{ runner.arch }}-v1
-          restore-keys: |
-            brew-ncnn-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Install prebuilt NCNN (macOS Homebrew)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          brew install ncnn libomp
+          if [ "${{ matrix.lmflow_platform }}" = "linux-x86_64" ]; then
+            curl -fsSL --retry 5 --retry-delay 3 -o /tmp/ncnn.zip \
+              "https://github.com/Tencent/ncnn/releases/download/${NCNN_TAG}/ncnn-${NCNN_TAG}-ubuntu-2404.zip"
+            unzip -q /tmp/ncnn.zip -d /tmp/ncnn-extract
+            mv /tmp/ncnn-extract/ncnn-${NCNN_TAG}-ubuntu-2404/* .cache/ncnn/
+            rm -rf /tmp/ncnn.zip /tmp/ncnn-extract
+          else
+            curl -fsSL --retry 5 --retry-delay 3 -o /tmp/ncnn-src.zip \
+              "https://github.com/Tencent/ncnn/releases/download/${NCNN_TAG}/ncnn-${NCNN_TAG}-full-source.zip"
+            unzip -q /tmp/ncnn-src.zip -d /tmp/ncnn-src
+            if [ -f /tmp/ncnn-src/CMakeLists.txt ]; then
+              NCNN_SRC=/tmp/ncnn-src
+            else
+              NCNN_SRC=$(dirname "$(find /tmp/ncnn-src -maxdepth 2 -name CMakeLists.txt | head -n 1)")
+            fi
+            cmake -S "$NCNN_SRC" -B /tmp/ncnn-build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+              -DNCNN_VULKAN=OFF \
+              -DNCNN_BUILD_EXAMPLES=OFF \
+              -DNCNN_BUILD_TOOLS=OFF \
+              -DNCNN_BUILD_BENCHMARK=OFF \
+              -DNCNN_BUILD_TESTS=OFF \
+              -DCMAKE_INSTALL_PREFIX="$PWD/.cache/ncnn"
+            cmake --build /tmp/ncnn-build --parallel "$(nproc)"
+            cmake --install /tmp/ncnn-build
+            rm -rf /tmp/ncnn-src.zip /tmp/ncnn-src /tmp/ncnn-build
+          fi
 
       - name: Configure and build plugin + static lib + C++ tests
         shell: bash
         run: |
           set -euo pipefail
-          PREFIX="$PWD/.cache/lmflow-sdk"
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            PREFIX="$PREFIX;$PWD/.cache/ncnn"
-          else
-            PREFIX="$PREFIX;$(brew --prefix)"
-          fi
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="$PREFIX"
+            -DCMAKE_PREFIX_PATH="$PWD/.cache/lmflow-sdk;$PWD/.cache/ncnn"
           cmake --build build --parallel
 
       - name: Run KernelRunner + Graph::Reset() + CLI contracts & pipeline CTests
@@ -113,13 +125,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PY_BIN=python3
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            python3 -m venv .cache/pyvenv
-            .cache/pyvenv/bin/pip install -q "pylmflow>=0.7.0"
-            PY_BIN=.cache/pyvenv/bin/python
-          fi
-          "$PY_BIN" python/run_prototype.py \
+          python3 -m venv .cache/pyvenv
+          .cache/pyvenv/bin/pip install -q "pylmflow>=0.7.0"
+          .cache/pyvenv/bin/python python/run_prototype.py \
             --cli "$PWD/.cache/lmflow-sdk/bin/lmflow" \
             --plugin-dir "$PWD/build" \
             --out-dir build/parity_out
@@ -129,6 +137,153 @@ jobs:
             --out-dir build/bench_out \
             --num-frames 32 \
             --size 128
+
+      - name: Package relocatable plugin bundle and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'if [ -d .cache/ncnn.hidden ]; then mv .cache/ncnn.hidden .cache/ncnn; fi' EXIT
+          python3 scripts/package_plugin.py \
+            --kind shared_plugin \
+            --name lmflow-ncnn \
+            --repo lmflow-ai/lmflow-ncnn \
+            --tag "${CI_PACKAGE_TAG}" \
+            --target "${{ matrix.lmflow_platform }}" \
+            --plugin-binary "build/liblmflow_ncnn.so" \
+            --search-dir "$PWD/.cache/ncnn/lib" \
+            --kernels "${PLUGIN_KERNELS}" \
+            --out-dir dist
+          rm -rf build
+          if [ -d .cache/ncnn ]; then mv .cache/ncnn .cache/ncnn.hidden; fi
+          ARCHIVE=$(ls -1 dist/*.tar.gz | head -n 1)
+          python3 scripts/package_plugin.py \
+            --verify-archive "$ARCHIVE" \
+            --verify-cli ".cache/lmflow-sdk/bin/lmflow" \
+            --kernels "${PLUGIN_KERNELS}"
+
+  build-windows-x86_64:
+    name: windows-x86_64 (LMFlow SDK + NCNN)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache LMFlow Windows SDK (${{ env.LMFLOW_TAG }})
+        id: cache-lmflow-sdk
+        uses: actions/cache@v4
+        with:
+          path: .cache/lmflow-sdk
+          key: lmflow-sdk-windows-x86_64-${{ env.LMFLOW_TAG }}
+
+      - name: Acquire LMFlow Windows SDK (${{ env.LMFLOW_TAG }})
+        if: steps.cache-lmflow-sdk.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          SDK_REPO: ${{ env.LMFLOW_REPO }}
+          SDK_TAG: ${{ env.LMFLOW_TAG }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path .cache/lmflow-sdk | Out-Null
+          $asset = "lmflow-$env:SDK_TAG-windows-x86_64.zip"
+          $url = "https://github.com/$env:SDK_REPO/releases/download/$env:SDK_TAG/$asset"
+          Write-Host "Checking prebuilt Windows SDK at $url ..."
+          $PSNativeCommandUseErrorActionPreference = $false
+          & curl.exe -fsSL --retry 3 --retry-delay 2 -o .cache/lmflow-sdk.zip $url 2>$null
+          if ($LASTEXITCODE -eq 0 -and (Test-Path .cache/lmflow-sdk.zip)) {
+            $PSNativeCommandUseErrorActionPreference = $true
+            Expand-Archive -Path .cache/lmflow-sdk.zip -DestinationPath .cache/lmflow-sdk-extract -Force
+            $top = Get-ChildItem .cache/lmflow-sdk-extract -Directory | Select-Object -First 1
+            if ($top) {
+              Copy-Item -Path "$($top.FullName)\*" -Destination .cache/lmflow-sdk -Recurse -Force
+            } else {
+              Copy-Item -Path ".cache/lmflow-sdk-extract\*" -Destination .cache/lmflow-sdk -Recurse -Force
+            }
+            Remove-Item -Recurse -Force .cache/lmflow-sdk.zip, .cache/lmflow-sdk-extract
+          } else {
+            Write-Host "Prebuilt Windows SDK not yet published for $env:SDK_TAG; building from tag source..."
+            Remove-Item -Force -ErrorAction SilentlyContinue .cache/lmflow-sdk.zip
+            $PSNativeCommandUseErrorActionPreference = $true
+            git clone --depth 1 --branch $env:SDK_TAG "https://github.com/$env:SDK_REPO.git" .cache/lmflow-src
+            cmake -S .cache/lmflow-src -B .cache/lmflow-build -A x64 `
+              -DLMFLOW_BUILD_TESTS=OFF `
+              -DLMFLOW_BUILD_CLI=ON `
+              -DLMFLOW_BUILD_FFMPEG_PLUGINS=OFF `
+              -DLMFLOW_BUILD_SHARED_LIBS=ON
+            cmake --build .cache/lmflow-build --config Release --parallel
+            cmake --install .cache/lmflow-build --config Release --prefix "$PWD\.cache\lmflow-sdk"
+            Remove-Item -Recurse -Force .cache/lmflow-src, .cache/lmflow-build
+          }
+          $PSNativeCommandUseErrorActionPreference = $true
+          & .cache/lmflow-sdk/bin/lmflow.exe --version
+
+      - name: Cache NCNN (Windows VS2022)
+        id: cache-ncnn
+        uses: actions/cache@v4
+        with:
+          path: .cache/ncnn
+          key: ncnn-windows-x86_64-${{ env.NCNN_TAG }}
+
+      - name: Download prebuilt NCNN (Windows VS2022)
+        if: steps.cache-ncnn.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path .cache/ncnn | Out-Null
+          curl.exe -fsSL --retry 5 --retry-delay 3 `
+            "https://github.com/Tencent/ncnn/releases/download/${env:NCNN_TAG}/ncnn-${env:NCNN_TAG}-windows-vs2022.zip" `
+            -o .cache/ncnn.zip
+          Expand-Archive -Path .cache/ncnn.zip -DestinationPath .cache/ncnn-extract -Force
+          $top = Get-ChildItem .cache/ncnn-extract -Directory | Select-Object -First 1
+          Copy-Item -Path "$($top.FullName)\*" -Destination .cache/ncnn -Recurse -Force
+          Remove-Item -Recurse -Force .cache/ncnn.zip, .cache/ncnn-extract
+
+      - name: Configure, build, and test lmflow-ncnn
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $pyExe = (Get-Command python).Source
+          cmake -S . -B build -A x64 `
+            -DCMAKE_PREFIX_PATH="$PWD\.cache\lmflow-sdk;$PWD\.cache\ncnn\x64" `
+            -DPython3_EXECUTABLE="$pyExe"
+          cmake --build build --config Release --parallel
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package relocatable plugin bundle and verify
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/package_plugin.py `
+            --kind shared_plugin `
+            --name lmflow-ncnn `
+            --repo lmflow-ai/lmflow-ncnn `
+            --tag "$env:CI_PACKAGE_TAG" `
+            --target windows-x86_64 `
+            --plugin-binary "build/Release/lmflow_ncnn.dll" `
+            --kernels "$env:PLUGIN_KERNELS" `
+            --out-dir dist
+          try {
+            Remove-Item -Recurse -Force build
+            Move-Item .cache/ncnn .cache/ncnn.hidden
+            $archive = (Get-ChildItem dist/*.zip | Select-Object -First 1).FullName
+            python scripts/package_plugin.py `
+              --verify-archive "$archive" `
+              --verify-cli "$PWD\.cache\lmflow-sdk\bin\lmflow.exe" `
+              --kernels "$env:PLUGIN_KERNELS"
+          } finally {
+            if (Test-Path .cache/ncnn.hidden) {
+              Move-Item .cache/ncnn.hidden .cache/ncnn
+            }
+          }
 
   android-arm64:
     name: android-arm64 (NDK static cross-compile)

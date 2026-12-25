@@ -12,7 +12,7 @@ on:
       lmflow_tag:
         description: "LMFlow release tag to download the prebuilt SDK from"
         required: false
-        default: "v0.9.0"
+        default: "v0.10.0"
 
 permissions:
   contents: read
@@ -23,8 +23,10 @@ concurrency:
 
 env:
   LMFLOW_REPO: lmflow-ai/lmflow
-  LMFLOW_TAG: ${{ github.event.inputs.lmflow_tag || 'v0.9.0' }}
+  LMFLOW_TAG: ${{ github.event.inputs.lmflow_tag || 'v0.10.0' }}
   NCNN_TAG: "20261020"
+  PLUGIN_KERNELS: "NcnnInfer,SyntheticTensorSource,TopKClassify"
+  CI_PACKAGE_TAG: "v0.0.0-ci"
 
 jobs:
   desktop:
@@ -59,28 +61,7 @@ jobs:
             | tar -xz -C .cache/lmflow-sdk --strip-components=1
           .cache/lmflow-sdk/bin/lmflow --version
 
-      - name: Cache prebuilt NCNN (Linux)
-        if: runner.os == 'Linux'
-        id: cache-ncnn
-        uses: actions/cache@v4
-        with:
-          path: .cache/ncnn
-          key: ncnn-${{ matrix.lmflow_platform }}-${{ env.NCNN_TAG }}
-
-      - name: Install prebuilt NCNN (Linux)
-        if: runner.os == 'Linux' && steps.cache-ncnn.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p .cache/ncnn
-          curl -fsSL --retry 5 --retry-delay 3 -o /tmp/ncnn.zip \
-            "https://github.com/Tencent/ncnn/releases/download/${NCNN_TAG}/ncnn-${NCNN_TAG}-ubuntu-2404.zip"
-          unzip -q /tmp/ncnn.zip -d /tmp/ncnn-extract
-          mv /tmp/ncnn-extract/ncnn-${NCNN_TAG}-ubuntu-2404/* .cache/ncnn/
-          rm -rf /tmp/ncnn.zip /tmp/ncnn-extract
-
       - name: Cache macOS Homebrew downloads
-        if: runner.os == 'macOS'
         uses: actions/cache@v4
         with:
           path: ~/Library/Caches/Homebrew
@@ -89,7 +70,6 @@ jobs:
             brew-ncnn-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install prebuilt NCNN (macOS Homebrew)
-        if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
@@ -99,15 +79,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PREFIX="$PWD/.cache/lmflow-sdk"
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            PREFIX="$PREFIX;$PWD/.cache/ncnn"
-          else
-            PREFIX="$PREFIX;$(brew --prefix)"
-          fi
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="$PREFIX"
+            -DCMAKE_PREFIX_PATH="$PWD/.cache/lmflow-sdk;$(brew --prefix)"
           cmake --build build --parallel
 
       - name: Run KernelRunner + Graph::Reset() + CLI contracts & pipeline CTests
@@ -120,13 +94,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PY_BIN=python3
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            python3 -m venv .cache/pyvenv
-            .cache/pyvenv/bin/pip install -q "pylmflow>=0.7.0"
-            PY_BIN=.cache/pyvenv/bin/python
-          fi
-          "$PY_BIN" python/run_prototype.py \
+          python3 python/run_prototype.py \
             --cli "$PWD/.cache/lmflow-sdk/bin/lmflow" \
             --plugin-dir "$PWD/build" \
             --out-dir build/parity_out
@@ -137,3 +105,24 @@ jobs:
             --num-frames 32 \
             --size 128
 
+      - name: Package relocatable plugin bundle and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/package_plugin.py \
+            --kind shared_plugin \
+            --name lmflow-ncnn \
+            --repo lmflow-ai/lmflow-ncnn \
+            --tag "${CI_PACKAGE_TAG}" \
+            --target "${{ matrix.lmflow_platform }}" \
+            --plugin-binary "build/liblmflow_ncnn.dylib" \
+            --search-dir "$(brew --prefix)/lib" \
+            --search-dir "$(brew --prefix libomp)/lib" \
+            --kernels "${PLUGIN_KERNELS}" \
+            --out-dir dist
+          rm -rf build
+          ARCHIVE=$(ls -1 dist/*.tar.gz | head -n 1)
+          python3 scripts/package_plugin.py \
+            --verify-archive "$ARCHIVE" \
+            --verify-cli ".cache/lmflow-sdk/bin/lmflow" \
+            --kernels "${PLUGIN_KERNELS}"
